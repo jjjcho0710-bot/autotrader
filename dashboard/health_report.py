@@ -148,7 +148,23 @@ async def _section_gate_blocks(pool: Any, today: date) -> Dict[str, Any]:
             """, today, pattern)
             counts[gate] = _dedupe_gate_events(
                 [r["at"] for r in journal_rows], [r["at"] for r in decision_rows])
-    return {"by_gate": counts, "total": sum(counts.values())}
+        # [AT] feat/strategy-size-multiplier: 전략 배율로 축소 매수한 건수(차단 아님 — total에 합산 안 함)
+        reduced: Dict[str, int] = {}
+        try:
+            from common.position_sizing import get_strategy_size_mults
+            for strat, mult in get_strategy_size_mults().items():
+                if mult == 1.0:
+                    continue
+                n = await conn.fetchval("""
+                    SELECT COUNT(*) FROM stark_decisions
+                    WHERE DATE(decided_at AT TIME ZONE 'Asia/Seoul') = $1
+                      AND decision = 'SIZE_REDUCED' AND strategy = $2
+                      AND reason LIKE 'strategy_mult=%'
+                """, today, strat)
+                reduced[strat] = int(n or 0)
+        except Exception as e:
+            logger.warning(f"전략 배율 축소 건수 집계 실패(무시): {e}")
+    return {"by_gate": counts, "total": sum(counts.values()), "strategy_reduced": reduced}
 
 
 def _recent_trading_days(today: date, n: int = 2) -> List[date]:
@@ -510,6 +526,7 @@ async def build_health_report(
             f"총 {d['total']}건 ("
             + ", ".join(f"{k} {v}" for k, v in d["by_gate"].items())
             + ")"
+            + "".join(f" · {k} 축소매수 {v}건" for k, v in (d.get("strategy_reduced") or {}).items())
         )))
     lines.append(_fmt_section_line(
         "d) 포지션 조회:", pos,

@@ -14,7 +14,16 @@ AI 자동매수(stark/execution_guard.py)와 수동 채팅매수·제안승인 �
 order_handler.py)가 compute_projected_weight_pct() 하나를 공용으로 쓴다.
 """
 
+import json
+import logging
+import os
 from typing import Optional
+
+logger = logging.getLogger("common.position_sizing")
+
+# [AT] feat/strategy-size-multiplier: 전략별 매수금액 배율(JSON). AI 자동매수 사이징의 확신도 배율 이후,
+# 종목당 비중 상한 적용 이전에 곱한다. 환경변수 STRATEGY_SIZE_MULT로 덮어쓴다. 없는 전략은 1.0.
+DEFAULT_STRATEGY_SIZE_MULT = '{"RSI반등":0.5}'
 
 DEFAULT_STOP_LOSS_PCT = 7.0
 # strategy_config.stop_loss 안전 범위(퍼센트 크기 기준, 저장 관례는 -15 ~ -2) — [AT]
@@ -114,3 +123,35 @@ def resolve_stop_loss_pct(raw, default: float = DEFAULT_STOP_LOSS_PCT):
     if pct != pct or not (STOP_LOSS_MIN_PCT <= pct <= STOP_LOSS_MAX_PCT):  # NaN 포함
         return float(default), False
     return pct, True
+
+
+def get_strategy_size_mults() -> dict:
+    """STRATEGY_SIZE_MULT(JSON {전략명: 배율})를 읽는다. JSON 파싱 오류면 {}(전부 1.0)+경고,
+    배율이 숫자가 아니거나 0 이하인 항목은 제외(1.0)+경고 — 매매를 막지 않는다."""
+    raw = os.getenv("STRATEGY_SIZE_MULT", DEFAULT_STRATEGY_SIZE_MULT)
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON 객체가 아님")
+    except Exception as e:
+        logger.warning(f"STRATEGY_SIZE_MULT 파싱 오류 — 전 전략 배율 1.0으로 되돌림: {e}")
+        return {}
+    result = {}
+    for k, v in parsed.items():
+        try:
+            m = float(v)
+        except (TypeError, ValueError):
+            logger.warning(f"STRATEGY_SIZE_MULT[{k}]={v!r} 숫자 아님 — 1.0으로 되돌림")
+            continue
+        if m != m or m <= 0:
+            logger.warning(f"STRATEGY_SIZE_MULT[{k}]={v!r} 0 이하 — 1.0으로 되돌림")
+            continue
+        result[str(k)] = m
+    return result
+
+
+def strategy_size_multiplier(strategy: Optional[str]) -> float:
+    """전략별 사이징 배율(없으면 1.0)."""
+    if not strategy:
+        return 1.0
+    return get_strategy_size_mults().get(strategy, 1.0)

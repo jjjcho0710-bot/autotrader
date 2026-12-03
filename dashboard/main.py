@@ -2453,7 +2453,8 @@ async def _jarvis_proactive_advice(trigger: str = "auto") -> str:
                     rep = f"❌ 예약 실패: {qe}"
             else:
                 try:
-                    sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True})
+                    sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True,
+                                          "_order_source_tag": "advice_auto"})
                     rep = sub.get("reply") or sub.get("error") or "결과 없음"
                 except Exception as ae:
                     rep = f"❌ 실행 오류: {ae}"
@@ -3083,7 +3084,8 @@ async def _run_advice_queue():
             if "매수" in cmd:
                 logger.warning(f"🚫 장외 예약 매수 command 건너뜀: {cmd}")
                 continue
-            sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True})
+            sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True,
+                                          "_order_source_tag": "advice_auto"})
             await _send_telegram(f"⏰ 예약 실행: {cmd}\n{sub.get('reply') or sub.get('error')}", dest="personal")
     except Exception as qe:
         logger.warning(f"예약 실행 오류: {qe}")

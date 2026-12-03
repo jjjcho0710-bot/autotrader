@@ -466,9 +466,17 @@ async def handle_trade_command(
     action = "buy" if is_buy else "sell"
     action_kr = "매수" if is_buy else "매도"
     is_advice_approved = order_source_tag == "advice_approved"
-    _strategy_tag = "제안승인" if is_advice_approved else "수동지시"
-    _decision_tag = "ADVICE_APPROVED" if is_advice_approved else "MANUAL"
+    # AI 자동 실행(advice_auto) 매도는 '자동AI매도'로 분리한다 — '손절' 문자열을 쓰지 않아
+    # 손절 쿨다운(strategy LIKE '%손절%')·손절 집계에 섞이지 않는다. 매도에만 적용한다
+    # ([AT] fix/advice-sell-label-and-config-lock).
+    is_advice_auto_sell = order_source_tag == "advice_auto" and is_sell
+    _strategy_tag = ("제안승인" if is_advice_approved
+                     else "자동AI매도" if is_advice_auto_sell else "수동지시")
+    _decision_tag = ("ADVICE_APPROVED" if is_advice_approved
+                     else "ADVICE_AUTO" if is_advice_auto_sell else "MANUAL")
     _decision_tag_uncertain = _decision_tag + "_UNCERTAIN_FILLED"
+    _reply_tag = ("능동 제안 승인" if is_advice_approved
+                  else "AI 자동 실행" if is_advice_auto_sell else "사용자 직접 지시")
 
     # 현재가 — dashboard의 KIS 속도제한 대응 시세 조회(_fetch_kis_inquire_price →
     # _kis_quote_get, 최대 2회 재시도)를 RouterContext로 주입받아 재사용한다
@@ -662,7 +670,7 @@ async def handle_trade_command(
                 await send_telegram_fn(
                     _fill_channel_summary(name, symbol, action_kr, filled_qty, fill_price, pnl_rate), dest="channel")
             await log_journal_fn("stock_trader", symbol, name, action, _strategy_tag,
-                                  user_msg[:200], _decision_tag, "사용자 직접 지시" if not is_advice_approved else "능동 제안 승인",
+                                  user_msg[:200], _decision_tag, _reply_tag,
                                   True, True, fill_price, filled_qty, source="chat")
             return (f"✅ [실제 체결] {name}({symbol}) {filled_qty}주 {action_kr} {done_label} — "
                     f"{fill_price:,.0f}원 × {filled_qty}주 = {fill_price*filled_qty:,.0f}원"
@@ -673,7 +681,7 @@ async def handle_trade_command(
                 symbol, is_buy, pre_qty=pre_qty, get_positions_fn=get_stock_positions_fn, redis=redis,
                 invalidate_cache_fn=invalidate_cache_fn,
                 bot="stock_trader", name=name, qty=float(qty), price=float(price), strategy=_strategy_tag,
-                reason=user_msg[:200], reply="사용자 직접 지시" if not is_advice_approved else "능동 제안 승인",
+                reason=user_msg[:200], reply=_reply_tag,
                 order_no=result.get("order_no"),
                 pre_avg_price=avg_price if (is_sell and avg_price > 0) else None)
             if recon["status"] == "filled":
@@ -716,13 +724,13 @@ async def handle_trade_command(
                         _fill_channel_summary(name, symbol, action_kr, diff_qty, price, pnl_rate), dest="channel")
                 await log_journal_fn("stock_trader", symbol, name, action, _strategy_tag,
                                       user_msg[:200], _decision_tag_uncertain,
-                                      "사용자 직접 지시(응답지연 체결확인)" if not is_advice_approved else "능동 제안 승인(응답지연 체결확인)",
+                                      _reply_tag + "(응답지연 체결확인)",
                                       True, True, price, diff_qty, source="chat")
                 return (f"✅ 체결 확인(응답 지연) — {name}({symbol}) {diff_qty}주 {action_kr} "
                         f"— {price:,}원 × {diff_qty}주 = {price*diff_qty:,}원{pnl_text}{sizing_note}{momentum_note}")
             await log_journal_fn("stock_trader", symbol, name, action, _strategy_tag,
                                   user_msg[:200], _decision_tag,
-                                  "사용자 직접 지시" if not is_advice_approved else "능동 제안 승인",
+                                  _reply_tag,
                                   True, False, price, qty, source="chat")
             return (f"⚠️ {name}({symbol}) 주문 결과 불명 — 보유 수량 변화 없음. "
                     f"미체결일 수 있으니 포트폴리오에서 확인 후 재지시하세요")

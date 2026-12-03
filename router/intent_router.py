@@ -30,6 +30,9 @@ from router.handlers import (
 
 logger = logging.getLogger("router.intent_router")
 
+# AI 자동 실행 경로(_jarvis_proactive_advice·_run_advice_queue)가 jarvis_chat에 싣는 출처 태그
+ADVICE_AUTO_TAG = "advice_auto"
+
 
 @dataclass
 class RouterContext:
@@ -89,6 +92,23 @@ async def route_early(user_msg: str, ctx: RouterContext) -> Optional[str]:
     reply = await directive_handler.handle(user_msg, ctx.pool, ctx.redis)
     if reply is not None:
         return reply
+
+    # AI 자동 실행 경로(order_source_tag=advice_auto)는 전략 설정(손절/익절/매수금액)을 바꾸지 않는다
+    # — 제안 텍스트로만 남기고 사람이 채팅으로 직접 입력할 때만 적용된다
+    # ([AT] fix/advice-sell-label-and-config-lock).
+    if ctx.order_source_tag == ADVICE_AUTO_TAG:
+        _blocked = setting_handler.detect_setting_change(user_msg)
+        if _blocked:
+            logger.warning(
+                f"🚫 AI 자동 경로 설정 변경 거부({'/'.join(_blocked)}): {user_msg[:80]} — 제안으로만 남김")
+            try:
+                await ctx.send_telegram(
+                    f"🚫 AI 자동 실행은 손절/익절/매수금액 설정을 바꾸지 않습니다 — 제안으로만 남김: "
+                    f"{user_msg[:60]} (적용하려면 채팅에 직접 입력)", dest="personal")
+            except Exception as e:
+                logger.warning(f"설정 변경 거부 알림 실패(무시): {e}")
+            return (f"⚠️ 설정 변경은 자동 실행하지 않고 제안으로만 남겼습니다: {user_msg[:60]} "
+                    f"(적용하려면 채팅에 직접 입력해 주세요)")
 
     # 전략 설정 실시간 변경 (손절/익절/매수금액)
     reply = await setting_handler.handle(user_msg, ctx.pool, ctx.redis, ctx.send_telegram)

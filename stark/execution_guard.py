@@ -17,6 +17,7 @@ LLM을 호출하지 않는다. execute()는 decision_engine이 이미 내린 판
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -569,14 +570,92 @@ async def _resolve_held_and_inflight_symbols(redis: Any, get_positions_fn) -> tu
     return kis_held_symbols | inflight_symbols, False
 
 
+# [AT] feat/same-day-reentry-block: 오늘(KST) 같은 bot·종목을 이미 매도했으면 매수를 차단한다
+# (전략명 무관 — '수동지시'·'자동AI매도'·손절·익절 모두 포함). 11/9 006360처럼 수동 전량 매도 85초 뒤
+# 신호 매수가 다시 들어가는 재진입을 막는다. 환경변수 REENTRY_SAME_DAY_BLOCK(기본 true)로 끈다.
+REENTRY_BLOCK_CODE = "reentry_same_day"
+REENTRY_BLOCK_REASON = f"{REENTRY_BLOCK_CODE}: 오늘 이미 매도한 종목이라 당일 재매수를 차단했습니다"
+
+
+def reentry_block_enabled() -> bool:
+    return os.getenv("REENTRY_SAME_DAY_BLOCK", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+async def _sold_today(pool: Any, bot: str, symbol: str) -> bool:
+    """오늘(KST) trade_history에 같은 bot·종목 SELL이 있으면 True. 조회 실패는 False(fail-open)+경고."""
+    if pool is None:
+        logger.warning(f"당일 재진입 차단 확인 불가(pool 없음, 통과) [{symbol}]")
+        return False
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchval("""
+                SELECT 1 FROM trade_history
+                WHERE bot=$1 AND symbol=$2 AND side='SELL'
+                  AND DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
+                LIMIT 1
+            """, bot, symbol)
+        return bool(row)
+    except Exception as e:
+        logger.warning(f"당일 재진입 차단 확인 실패(fail-open, 통과) [{symbol}]: {e}")
+        return False
+
+
+async def _record_reentry_block(
+    symbol: str, price: float, *, pool: Any, redis: Any, send_telegram_fn: Optional[Any],
+    log_decision_row: bool, name: Optional[str], strategy: Optional[str], qty: Optional[float],
+) -> None:
+    """차단 사실 기록: stark_decisions SKIP(헬스리포트 c) 집계 대상), 텔레그램은 종목·규칙별 일 1회."""
+    logger.info(f"⛔ 당일 재진입 차단 [{symbol}] {REENTRY_BLOCK_CODE}")
+    if log_decision_row:
+        try:
+            from stark.decision_logger import log_decision
+            await log_decision(
+                pool, symbol, "SKIP", name=name, reason=REENTRY_BLOCK_REASON,
+                rationale="실행 레이어 안전장치: 당일 매도 종목 재매수 차단(reentry_same_day)",
+                strategy=strategy, source="execution_guard", executed=False, order_success=None,
+                price=float(price), quantity=float(qty) if qty is not None else None)
+        except Exception as e:
+            logger.warning(f"재진입 차단 stark_decisions 기록 실패(무시) [{symbol}]: {e}")
+    if send_telegram_fn is None:
+        return
+    day = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+    key = f"alert:{REENTRY_BLOCK_CODE}:{symbol}:{day}"
+    try:
+        if redis is not None and await redis.get(key):
+            return
+    except Exception:
+        pass
+    try:
+        await send_telegram_fn(
+            f"⛔ {name or symbol}({symbol}) 매수 차단 — 오늘 이미 매도한 종목입니다({REENTRY_BLOCK_CODE})")
+    except Exception as e:
+        logger.warning(f"재진입 차단 알림 실패(무시) [{symbol}]: {e}")
+        return
+    if redis is not None:
+        try:
+            await redis.setex(key, 24 * 3600, "1")
+        except Exception:
+            pass
+
+
 async def check_buy_position_limits(
     symbol: str, price: float, *, pool: Any, redis: Any, bot: str,
     get_positions_fn, max_positions: Optional[int] = None,
+    send_telegram_fn: Optional[Any] = None, name: Optional[str] = None,
+    strategy: Optional[str] = None, qty: Optional[float] = None, log_reentry_decision: bool = True,
 ) -> Optional[Dict[str, str]]:
     """보유 종목수 한도(fail-closed) + 이미 보유 중인 종목의 추가매수(물타기) 정책을 한
     곳에서 검사한다. 신호 경로(execute())와 채팅 직접매수 경로(buy_gate())가 공용으로 쓴다
     (PM 지시: 코드를 복사하지 말고 기존 함수를 재사용·추출). 반환: 통과 시 None. 차단 시
     {"blocked": 사유코드, "reason": 사람이 읽을 문구}(max_positions_limit은 "limit" 키도 포함)."""
+    # 당일 재진입 차단([AT] feat/same-day-reentry-block) — 신호(execute)·채팅(buy_gate)·제안승인
+    # 세 경로가 모두 이 함수를 지나므로 여기 한 곳에서 검사한다. 조회 실패는 통과(fail-open).
+    if reentry_block_enabled() and await _sold_today(pool, bot, symbol):
+        await _record_reentry_block(
+            symbol, price, pool=pool, redis=redis, send_telegram_fn=send_telegram_fn,
+            log_decision_row=log_reentry_decision, name=name, strategy=strategy, qty=qty)
+        return {"blocked": REENTRY_BLOCK_CODE, "reason": REENTRY_BLOCK_REASON}
+
     total_held_symbols, check_failed = await _resolve_held_and_inflight_symbols(redis, get_positions_fn)
     if check_failed:
         return {"blocked": "positions_check_failed", "reason": "보유 종목수 확인 불가"}
@@ -1139,6 +1218,8 @@ async def execute(
             blocked = await check_buy_position_limits(
                 symbol, price, pool=pool, redis=redis, bot=bot,
                 get_positions_fn=get_positions_fn, max_positions=limit,
+                send_telegram_fn=send_telegram_fn, name=name, strategy=strategy, qty=qty,
+                log_reentry_decision=False,  # 아래 공통 SKIP 기록이 남기므로 중복 방지
             )
             if blocked:
                 block_code = blocked["blocked"]
@@ -1149,6 +1230,8 @@ async def execute(
                     rationale = "실행 레이어 안전장치: KIS 보유 종목수 확인 실패/예외/stale 상태로 매수 차단(fail-closed)"
                 elif block_code == "max_positions_limit":
                     rationale = f"실행 레이어 안전장치: 최대 보유 종목수({blocked.get('limit')}) 도달로 인한 매수 차단"
+                elif block_code == REENTRY_BLOCK_CODE:
+                    rationale = "실행 레이어 안전장치: 당일 매도 종목 재매수 차단(reentry_same_day)"
                 else:
                     rationale = f"실행 레이어 안전장치: 보유중 종목 추가매수(물타기) 정책 위반({block_code})"
 
@@ -1495,6 +1578,7 @@ async def buy_gate(
     symbol: str, price: float, *, pool: Any, redis: Any, bot: str = "stock_trader",
     get_positions_fn: Optional[Any] = None, get_market_warning_fn: Optional[Any] = None,
     max_positions: Optional[int] = None, allow_missing_deps: bool = False,
+    send_telegram_fn: Optional[Any] = None, name: Optional[str] = None, qty: Optional[float] = None,
 ) -> Optional[Dict[str, str]]:
     """채팅 직접 매수(router/handlers/order_handler.handle_trade_command) 전용 매수 관문.
     신호 경로(stark/execution_guard.precheck + execute() 내 보유종목수/물타기 체크)와 동일한
@@ -1531,6 +1615,7 @@ async def buy_gate(
         position_blocked = await check_buy_position_limits(
             symbol, price, pool=pool, redis=redis, bot=bot,
             get_positions_fn=get_positions_fn, max_positions=max_positions,
+            send_telegram_fn=send_telegram_fn, name=name, qty=qty,
         )
         if position_blocked:
             return position_blocked

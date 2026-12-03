@@ -133,24 +133,91 @@ async def _get_held_qty(symbol: str, get_positions_fn, invalidate_cache_fn, redi
     return float(pos_row.get("qty", 0) or 0) if pos_row else 0.0
 
 
-async def _already_recorded(pool: Any, *, bot: str, symbol: str, side: str, qty: float) -> bool:
-    """같은 종목·방향·날짜·수량의 trade_history 행이 이미 있으면 True — 정산 보정
-    (dashboard/kis_history_reconcile.py)이나 다른 경로가 먼저 기록했을 수 있어 이중
-    기록을 막는다."""
+UNCERTAIN_RECORDED_KEY_PREFIX = "uncertain_recorded:"  # order_no별 INSERT 완료 표식(추적기가 직접 남김)
+UNCERTAIN_RECORDED_KEY_TTL_SEC = 3 * 24 * 3600
+UNCERTAIN_DUP_ALERT_KEY_PREFIX = "uncertain_dup_skip_alert:"  # 종목별·일 1회 알림 키
+
+
+async def _already_recorded(
+    pool: Any, *, bot: str, symbol: str, side: str, qty: float,
+    order_no: Optional[str] = None, registered_at: Optional[float] = None, redis: Any = None,
+) -> Optional[dict]:
+    """이 주문이 이미 trade_history에 기록됐으면 {"via": 근거, "row_id": 행 id 또는 None}, 아니면 None.
+
+    [AT] fix/uncertain-dedupe-by-order-no: 예전에는 같은 bot·종목·방향·수량·당일 행이 있으면
+    무조건 "이미 기록됨"으로 봐서, 같은 날 같은 수량의 두 번째 주문(11/9 006360 BUY 11주 두 건,
+    035420 BUY 1주 두 건)을 중복으로 오판해 INSERT를 건너뛰었다. 이제:
+    - order_no가 있으면 주문번호로만 판정한다. trade_history에는 주문번호 컬럼이 없어(스키마 변경 없이)
+      두 곳을 본다: (1) 추적기가 INSERT 직후 Redis에 남기는 표식(uncertain_recorded:<order_no>)
+      — INSERT 후 후속 단계 실패로 재폴링될 때의 이중 INSERT 방지, (2) 정산 보정이 남긴
+      reconcile_audit.note의 'odno=<order_no>' INSERT 행(보정이 먼저 기록한 경우).
+      수량·날짜가 같다는 이유만으로는 중복으로 보지 않는다.
+    - order_no가 없으면(기존 경로) 주문 등록 시각(registered_at) 이후에 생성된(created_at)
+      같은 bot·종목·방향·수량 행만 중복 후보로 인정한다. 등록 전에 있던 행은 다른 주문이다.
+    조회 자체가 실패하면 안전하게 기록 진행(None) — 기존 동작과 같다."""
     if pool is None:
-        return False
+        return None
     try:
+        if order_no:
+            if redis is not None:
+                try:
+                    if await redis.get(f"{UNCERTAIN_RECORDED_KEY_PREFIX}{order_no}"):
+                        return {"via": "redis_marker", "row_id": None}
+                except Exception as e:
+                    logger.warning(f"기록 표식 조회 실패(무시) [{symbol}] {order_no}: {e}")
+            like = f"%(odno={str(order_no).replace('%', '').replace('_', '')})%"
+            async with pool.acquire() as conn:
+                row_id = await conn.fetchval("""
+                    SELECT t.id FROM reconcile_audit a
+                    JOIN trade_history t ON t.id = a.trade_history_id
+                    WHERE a.action='INSERT' AND a.note LIKE $1
+                      AND t.symbol=$2 AND t.side=$3
+                    LIMIT 1
+                """, like, symbol, side.upper())
+            return {"via": "reconcile_audit_odno", "row_id": row_id} if row_id is not None else None
+        since = float(registered_at) if registered_at else _time.time()
         async with pool.acquire() as conn:
-            row = await conn.fetchval("""
-                SELECT 1 FROM trade_history
+            row_id = await conn.fetchval("""
+                SELECT id FROM trade_history
                 WHERE bot=$1 AND symbol=$2 AND side=$3 AND quantity=$4
-                  AND DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
-                LIMIT 1
-            """, bot, symbol, side.upper(), float(qty))
-        return row is not None
+                  AND created_at >= to_timestamp($5)
+                ORDER BY id LIMIT 1
+            """, bot, symbol, side.upper(), float(qty), since)
+        return {"via": "same_qty_after_registration", "row_id": row_id} if row_id is not None else None
     except Exception as e:
         logger.warning(f"중복 기록 확인 실패(안전하게 기록 진행) [{symbol}]: {e}")
-        return False
+        return None
+
+
+async def _notify_dup_skip(redis: Any, send_telegram_fn, *, symbol: str, name: str, side: str,
+                           qty: float, order_no: Optional[str], dup: dict) -> None:
+    """중복으로 INSERT를 건너뛴 사실을 조용히 넘기지 않는다 — WARNING 로그 + 텔레그램 1줄
+    (종목별 일 1회)."""
+    row_id = dup.get("row_id")
+    logger.warning(
+        f"불명 주문 재확인 — 이미 기록됨(중복 방지로 skip) [{symbol}] {side} {qty:.0f}주 "
+        f"order_no={order_no} 기존 행 id={row_id} 근거={dup.get('via')}")
+    day = _now_kst().strftime("%Y%m%d")
+    alert_key = f"{UNCERTAIN_DUP_ALERT_KEY_PREFIX}{symbol}:{day}"
+    if redis is not None:
+        try:
+            if await redis.get(alert_key):
+                return
+        except Exception:
+            pass
+    try:
+        await send_telegram_fn(
+            f"ℹ️ {name}({symbol}) 불명 주문 {'매수' if side == 'buy' else '매도'} {qty:.0f}주는 "
+            f"이미 기록돼 중복 방지로 건너뜀 (주문번호 {order_no or '없음'}, 기존 행 id {row_id}) — "
+            f"실제 체결과 다르면 확인 필요")
+    except Exception as e:
+        logger.warning(f"중복 skip 알림 실패(무시) [{symbol}]: {e}")
+        return
+    if redis is not None:
+        try:
+            await redis.setex(alert_key, 24 * 3600, "1")
+        except Exception:
+            pass
 
 
 async def _finalize_confirmed(
@@ -170,8 +237,13 @@ async def _finalize_confirmed(
     ordered_qty = ctx.get("qty") or 0
     db_side = "BUY" if side == "buy" else "SELL"
 
-    if await _already_recorded(pool, bot=bot, symbol=symbol, side=db_side, qty=qty_diff):
-        logger.info(f"불명 주문 재확인 — 이미 기록됨(중복 방지로 skip) [{symbol}]")
+    order_no = ctx.get("order_no")
+    dup = await _already_recorded(
+        pool, bot=bot, symbol=symbol, side=db_side, qty=qty_diff,
+        order_no=order_no, registered_at=ctx.get("registered_at"), redis=redis)
+    if dup:
+        await _notify_dup_skip(redis, send_telegram_fn, symbol=symbol, name=name, side=side,
+                               qty=qty_diff, order_no=order_no, dup=dup)
     else:
         pnl = None
         if side == "sell" and pre_avg_price:
@@ -187,6 +259,12 @@ async def _finalize_confirmed(
             except Exception as e:
                 logger.warning(f"불명 주문 지연 체결 기록 실패 — 다음 주기 재시도 [{symbol}]: {e}")
                 return  # 기록 실패 시 키를 지우지 않아야 다음 주기에 재시도된다
+            if order_no and redis is not None:
+                try:
+                    await redis.setex(f"{UNCERTAIN_RECORDED_KEY_PREFIX}{order_no}",
+                                      UNCERTAIN_RECORDED_KEY_TTL_SEC, "1")
+                except Exception as e:
+                    logger.warning(f"기록 표식 저장 실패(무시) [{symbol}] {order_no}: {e}")
         if log_journal_fn:
             try:
                 await log_journal_fn(bot, symbol, name, side, strategy, reason,

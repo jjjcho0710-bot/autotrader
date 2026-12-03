@@ -496,7 +496,9 @@ class TestPollUncertainOrders(unittest.IsolatedAsyncioTestCase):
         await uot.poll_uncertain_orders_once(redis, pool, get_positions, None, send_telegram, AsyncMock())
 
         self.assertEqual(len(pool._conn.inserted), 0)
-        self.assertEqual(sent, [])
+        # 조용히 건너뛰지 않는다: 텔레그램 1줄([AT] fix/uncertain-dedupe-by-order-no)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("중복 방지", sent[0])
         self.assertNotIn("order_uncertain:005880:buy", redis.store)
         self.assertNotIn("uncertain_order_pending:O1", redis.store)
 

@@ -117,12 +117,35 @@ async def apply_strategy_settings(pool: Any, redis: Any, changes: dict, *,
     return applied
 
 
+_SETTING_VERB_RE = re.compile(r"(변경|바꿔|바꾸|설정|해줘|올려|내려|조정)")
+_SL_RE = re.compile(r"손절[을를]?\s*(-?\d+(?:\.\d+)?)\s*%")
+_TP_RE = re.compile(r"익절[을를]?\s*(\+?\d+(?:\.\d+)?)\s*%")
+_AMT_RE = re.compile(r"매수\s*금액[을를]?\s*(\d+(?:\.\d+)?)\s*(만원|원)")
+
+
+def detect_setting_change(user_msg: str) -> list:
+    """handle()이 전략 설정(손절/익절/매수금액)을 바꿀 문구인지 저장 없이 판별한다.
+    바뀔 항목 이름 목록(stop_loss/take_profit/buy_amount)을 반환하고, 해당 없으면 빈 목록
+    ([AT] fix/advice-sell-label-and-config-lock — AI 자동 경로의 설정 변경 차단용)."""
+    msg = user_msg.replace(",", "").strip()
+    if not _SETTING_VERB_RE.search(msg):
+        return []
+    keys = []
+    if _SL_RE.search(msg):
+        keys.append("stop_loss")
+    if _TP_RE.search(msg):
+        keys.append("take_profit")
+    if _AMT_RE.search(msg):
+        keys.append("buy_amount")
+    return keys
+
+
 async def handle(user_msg: str, pool: Any, redis: Any, send_telegram_fn) -> Optional[str]:
     """전략 설정 실시간 변경 (배포 없음). 해당 없으면 None"""
     msg = user_msg.replace(",", "").strip()
 
     # 패턴: 손절 -7% / 익절 3% / 매수금액 100만원(또는 1000000원) + 변경/바꿔/설정/해줘
-    if not re.search(r"(변경|바꿔|바꾸|설정|해줘|올려|내려|조정)", msg):
+    if not _SETTING_VERB_RE.search(msg):
         return None
     # 손절 입력에 숫자가 둘 이상이면(예: "손절 -7%에서 -5%로") 어느 쪽이 목표인지 알 수 없어 저장하지 않고
     # 되묻는다([AT] fix/balance-fields). "손절" 이후 익절/매수금액 앞까지의 구간만 센다.
@@ -132,9 +155,9 @@ async def handle(user_msg: str, pool: Any, redis: Any, send_telegram_fn) -> Opti
         if len(_nums) >= 2:
             return (f"⚠️ 손절 값이 여러 개({', '.join(n.replace(' ', '') for n in _nums)})라 어느 값으로 "
                     f"바꿀지 알 수 없어 저장하지 않았습니다. 하나만 지정해 다시 말씀해 주세요. 예: \"손절 -5%로 변경\"")
-    m_sl = re.search(r"손절[을를]?\s*(-?\d+(?:\.\d+)?)\s*%", msg)
-    m_tp = re.search(r"익절[을를]?\s*(\+?\d+(?:\.\d+)?)\s*%", msg)
-    m_amt = re.search(r"매수\s*금액[을를]?\s*(\d+(?:\.\d+)?)\s*(만원|원)", msg)
+    m_sl = _SL_RE.search(msg)
+    m_tp = _TP_RE.search(msg)
+    m_amt = _AMT_RE.search(msg)
     if not (m_sl or m_tp or m_amt):
         return None
 

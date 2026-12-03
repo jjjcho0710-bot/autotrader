@@ -2453,7 +2453,8 @@ async def _jarvis_proactive_advice(trigger: str = "auto") -> str:
                     rep = f"❌ 예약 실패: {qe}"
             else:
                 try:
-                    sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True})
+                    sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True,
+                                          "_order_source_tag": "advice_auto"})
                     rep = sub.get("reply") or sub.get("error") or "결과 없음"
                 except Exception as ae:
                     rep = f"❌ 실행 오류: {ae}"
@@ -3083,7 +3084,8 @@ async def _run_advice_queue():
             if "매수" in cmd:
                 logger.warning(f"🚫 장외 예약 매수 command 건너뜀: {cmd}")
                 continue
-            sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True})
+            sub = await jarvis_chat({"message": cmd, "session_id": "advice", "_no_mirror": True,
+                                          "_order_source_tag": "advice_auto"})
             await _send_telegram(f"⏰ 예약 실행: {cmd}\n{sub.get('reply') or sub.get('error')}", dest="personal")
     except Exception as qe:
         logger.warning(f"예약 실행 오류: {qe}")
@@ -7496,6 +7498,19 @@ def _apply_stock_confidence_sizing(signal: Dict[str, Any], is_small: bool) -> in
 
     confidence_mult = STOCK_CONFIDENCE_MULT_SMALL if is_small else STOCK_CONFIDENCE_MULT_EXECUTE
     final_amount = base_amount * confidence_mult
+    # 전략별 배율([AT] feat/strategy-size-multiplier) — 확신도 배율 뒤, 예수금 캡·종목당 비중 상한
+    # (execution_guard.resolve_single_stock_cap_qty) 앞. 적용 사실은 signal에 남겨 호출부가 기록한다.
+    from common import position_sizing as _ps
+    strat_mult = _ps.strategy_size_multiplier(signal.get("strategy"))
+    if strat_mult != 1.0:
+        _cash0 = signal.get("cash")
+        _pre = base_amount * confidence_mult
+        if isinstance(_cash0, (int, float)) and _cash0 > 0:
+            _pre = min(_pre, _cash0)
+        signal["qty_before_strategy_mult"] = int(_pre // price)
+        final_amount *= strat_mult
+        signal["strategy_mult"] = strat_mult
+        logger.info(f"strategy_mult={strat_mult:g} 적용 [{signal.get('symbol')}] 전략={signal.get('strategy')}")
     cash = signal.get("cash")
     if isinstance(cash, (int, float)) and cash > 0:
         final_amount = min(final_amount, cash)
@@ -7621,6 +7636,23 @@ async def _jarvis_signal_impl(request: Request):
                     except Exception:
                         pass
                 signal["qty"] = qty
+
+            # 전략 배율 적용 사실 기록([AT] feat/strategy-size-multiplier): stark_decisions(SIZE_REDUCED)에
+            # reason='strategy_mult=0.5 ...'로 남겨 헬스리포트 c)가 센다. 기록 실패는 매매에 영향 없다.
+            if is_stock_buy and should_execute and signal.get("strategy_mult") and qty > 0:
+                try:
+                    from stark.decision_logger import log_decision
+                    _before = signal.get("qty_before_strategy_mult")
+                    await log_decision(
+                        db_pool, symbol, "SIZE_REDUCED", name=name,
+                        confidence=decision.get("confidence", 0.0),
+                        reason=(f"strategy_mult={signal['strategy_mult']:g}: 전략 {strategy} 매수금액 배율 적용 "
+                                f"수량 {_before}주 -> {qty}주"),
+                        rationale="전략별 사이징 배율(STRATEGY_SIZE_MULT) 적용 — 차단 아님",
+                        strategy=strategy, source="rule", executed=False, order_success=None,
+                        price=float(price), quantity=float(qty))
+                except Exception as _me:
+                    logger.warning(f"strategy_mult 기록 실패(무시) [{symbol}]: {_me}")
 
             # 2단계 사이징 가드 ([AT] fix/sizing-below-one-share, PM 승인): 확신도 배율·
             # 예수금 캡 적용 후 금액이 1주 가격 미만이면 1주를 강제 매수하지 않고 SKIP한다

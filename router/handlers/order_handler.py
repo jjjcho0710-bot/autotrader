@@ -243,6 +243,8 @@ async def handle_proposal_response(
             position_blocked = await check_buy_position_limits(
                 symbol, float(target["price"]), pool=pool, redis=redis, bot="stock_trader",
                 get_positions_fn=get_positions_fn,
+                send_telegram_fn=send_telegram_fn, name=target.get("name"),
+                strategy=target.get("strategy", "제안"), qty=float(target["qty"]),
             )
             if position_blocked:
                 logger.info(f"⛔ 제안 승인 매수 차단 [{symbol}] {position_blocked['blocked']}: {position_blocked['reason']}")
@@ -510,6 +512,7 @@ async def handle_trade_command(
             gate_blocked = await buy_gate(
                 symbol, price, pool=pool, redis=redis, bot="stock_trader",
                 get_positions_fn=get_stock_positions_fn, get_market_warning_fn=get_market_warning_fn,
+                send_telegram_fn=send_telegram_fn, name=name,
             )
             if gate_blocked:
                 logger.info(f"⛔ 채팅 매수 차단 [{symbol}] {gate_blocked['blocked']}: {gate_blocked['reason']}")

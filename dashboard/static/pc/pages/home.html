@@ -92,6 +92,10 @@ td{padding:9px 6px;border-bottom:1px solid var(--bd);}
         <div class="ct">감시 종목 <small id="wCnt"></small></div>
         <div id="wl"><div class="empty">로딩...</div></div>
       </div>
+      <div class="card mb-8" id="dhCard">
+        <div class="ct">데이터 신뢰 신호등 <small id="dhTime"></small></div>
+        <div id="dhRows" style="font-size:12px;line-height:1.6;"><div class="empty">로딩...</div></div>
+      </div>
       <div class="card mb-8">
         <div class="ct">오늘의 작전</div>
         <div id="plan" style="font-size:12px;line-height:1.9;white-space:pre-wrap;color:var(--tx);">로딩...</div>
@@ -370,8 +374,33 @@ async function loadBars(){
   }catch(e){}
 }
 
+// 데이터 신뢰 신호등(읽기 전용) — 색 + 텍스트(정상/주의/집계대기) 병기
+const DH_LABELS={index_daily:'지수 이력',surge_data:'급등 판정',fill_link:'체결 연결',daily_ohlcv_fresh:'일봉 최신'};
+const DH_TEXT={ok:'정상',warn:'주의',unknown:'집계대기'};
+const DH_COLOR={ok:'#10B981',warn:'#F59E0B',unknown:'#64748B'};
+async function loadDataHealth(){
+  const box=document.getElementById('dhRows'); if(!box)return;
+  try{const r=await fetch('/api/data-health');const j=await r.json();
+    box.textContent='';
+    for(const k of Object.keys(DH_LABELS)){
+      const m=j[k]||{status:'unknown',detail:'집계대기'};
+      const st=DH_TEXT[m.status]?m.status:'unknown';
+      const row=document.createElement('div');
+      row.style.cssText='display:flex;gap:8px;align-items:flex-start;padding:3px 0;';
+      const dot=document.createElement('span');
+      dot.style.cssText='width:10px;height:10px;border-radius:50%;margin-top:4px;flex-shrink:0;background:'+DH_COLOR[st];
+      const tag=document.createElement('b');tag.textContent=DH_TEXT[st];tag.style.cssText='min-width:52px;color:'+DH_COLOR[st];
+      const nm=document.createElement('span');nm.textContent=DH_LABELS[k];nm.style.cssText='min-width:68px;color:var(--dim);';
+      const dt=document.createElement('span');dt.textContent=m.detail||'';if(m.emphasis)dt.style.fontWeight='700';
+      row.append(dot,tag,nm,dt);box.appendChild(row);
+    }
+    const t=document.getElementById('dhTime');
+    if(t&&j.generated_at)t.textContent=j.generated_at.slice(5,16).replace('T',' ');
+  }catch(e){box.innerHTML='<div class="empty">집계대기 — 불러오기 실패</div>';}
+}
 function all(){loadKpi();loadPos();loadWatch();loadTl();}
-all();loadPlan();loadBars();
+all();loadPlan();loadBars();loadDataHealth();
+window.regInterval(loadDataHealth, 60000);
 // 자비스 화면에서 예약한 차트 자동 오픈
 try{
   const q=sessionStorage.getItem('open_chart_on_home');

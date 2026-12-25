@@ -63,6 +63,7 @@ from stark.decision_logger import get_recent_decisions, get_decisions_by_symbol
 from bot import telegram_bot
 from dashboard import kis_history_reconcile as _kis_recon
 from dashboard import health_report as _health_report
+from common import data_health as _data_health
 
 import time as _time
 
@@ -4567,6 +4568,41 @@ async def health_market_index_endpoint(collect: int = 0):
     except Exception as e:
         logger.error(f"시장지수 수동 확인 실패: {e}")
         return {"success": False, "error": str(e)}
+
+
+_DATA_HEALTH_CACHE_KEY = "cache:data_health"
+_DATA_HEALTH_CACHE_TTL = 60
+
+
+async def _data_health_raw() -> dict:
+    """데이터 신뢰 신호등 본체([AT] feat/data-health-signals) — 읽기 전용(SELECT만), 관찰 전용.
+    Redis가 있으면 60초 캐시, 없거나 실패하면 무시한다. 어떤 경우에도 예외를 던지지 않는다(항상 success=True,
+    실패한 지표만 unknown). 응답에는 접속 정보·예외 문구를 넣지 않는다."""
+    try:
+        if redis_client:
+            try:
+                cached = await redis_client.get(_DATA_HEALTH_CACHE_KEY)
+                if cached:
+                    return json.loads(cached if isinstance(cached, str) else cached.decode())
+            except Exception:
+                pass
+        report = await _data_health.build_report(db_pool)
+        if redis_client and report.get("overall") != "unknown":
+            try:
+                await redis_client.setex(_DATA_HEALTH_CACHE_KEY, _DATA_HEALTH_CACHE_TTL,
+                                         json.dumps(report, default=str, ensure_ascii=False))
+            except Exception:
+                pass
+        return report
+    except Exception as e:
+        logger.warning(f"데이터 신뢰 신호등 생성 실패: {type(e).__name__}")
+        return _data_health.unavailable_report()
+
+
+@app.get("/api/data-health")
+async def data_health_endpoint():
+    """데이터 신뢰 신호등 — index_daily / surge_data / fill_link / daily_ohlcv_fresh 4개 지표(읽기 전용)."""
+    return await _data_health_raw()
 
 
 @app.get("/api/events")

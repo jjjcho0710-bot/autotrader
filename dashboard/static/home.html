@@ -96,6 +96,17 @@
   .card .label { font-size: 12px; color: var(--text-dim); margin-bottom: 6px; }
   .card .value { font-size: 20px; font-weight: 700; }
 
+  /* ── 데이터 신뢰 신호등 (feat/data-health-signals) ── */
+  .dh-card { margin: 0 16px 4px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .dh-title { font-size: 12px; color: var(--text-dim); margin-bottom: 8px; display: flex; justify-content: space-between; }
+  .dh-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; font-size: 12px; line-height: 1.4; }
+  .dh-dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 3px; flex-shrink: 0; background: #64748B; }
+  .dh-ok .dh-dot { background: #10B981; } .dh-warn .dh-dot { background: #F59E0B; } .dh-unknown .dh-dot { background: #64748B; }
+  .dh-tag { font-weight: 700; min-width: 54px; }
+  .dh-ok .dh-tag { color: #10B981; } .dh-warn .dh-tag { color: #F59E0B; } .dh-unknown .dh-tag { color: #94A3B8; }
+  .dh-name { color: var(--text-dim); min-width: 70px; }
+  .dh-emph .dh-detail { font-weight: 700; }
+
   .up { color: var(--up); }
   .down { color: var(--down); }
   .flat { color: var(--text-dim); }
@@ -205,6 +216,12 @@
   </div>
 </div>
 
+<!-- 데이터 신뢰 신호등 (읽기 전용) -->
+<div class="dh-card" id="dhCard">
+  <div class="dh-title"><span>데이터 신뢰 신호등</span><span id="dhTime"></span></div>
+  <div id="dhRows"><div class="dh-row dh-unknown"><span class="dh-dot"></span><span class="dh-detail">불러오는 중...</span></div></div>
+</div>
+
 <!-- 보유 종목 -->
 <div class="section">
   <div class="section-title">
@@ -250,6 +267,36 @@ function cls(n) { return n > 0 ? "up" : n < 0 ? "down" : "flat"; }
 async function loadAll() {
   loadSummary();
   loadTrades();
+  loadDataHealth();
+}
+
+// 데이터 신뢰 신호등 — 색 + 텍스트(정상/주의/집계대기) 병기. 읽기 전용 API, 실패해도 다른 화면에 영향 없음.
+const DH_LABELS = {index_daily: "지수 이력", surge_data: "급등 판정", fill_link: "체결 연결", daily_ohlcv_fresh: "일봉 최신"};
+const DH_TEXT = {ok: "정상", warn: "주의", unknown: "집계대기"};
+async function loadDataHealth() {
+  const box = document.getElementById("dhRows");
+  if (!box) return;
+  try {
+    const r = await fetch(`${API}/api/data-health`);
+    const j = await r.json();
+    box.textContent = "";
+    for (const k of Object.keys(DH_LABELS)) {
+      const m = j[k] || {status: "unknown", detail: "집계대기"};
+      const st = DH_TEXT[m.status] ? m.status : "unknown";
+      const row = document.createElement("div");
+      row.className = `dh-row dh-${st}` + (m.emphasis ? " dh-emph" : "");
+      const parts = [["dh-dot", ""], ["dh-tag", DH_TEXT[st]], ["dh-name", DH_LABELS[k]], ["dh-detail", m.detail || ""]];
+      for (const [c, t] of parts) {
+        const sp = document.createElement("span");
+        sp.className = c; sp.textContent = t; row.appendChild(sp);
+      }
+      box.appendChild(row);
+    }
+    const t = document.getElementById("dhTime");
+    if (t && j.generated_at) t.textContent = j.generated_at.slice(5, 16).replace("T", " ");
+  } catch (e) {
+    box.innerHTML = '<div class="dh-row dh-unknown"><span class="dh-dot"></span><span class="dh-tag">집계대기</span><span class="dh-detail">불러오기 실패</span></div>';
+  }
 }
 
 async function loadSummary() {
@@ -377,6 +424,7 @@ async function loadTrades() {
 loadAll();
 setInterval(loadSummary, 10000);  // 10초마다 갱신
 setInterval(loadTrades, 15000);   // 15초마다 갱신
+setInterval(loadDataHealth, 60000);  // 60초마다 갱신 (서버 캐시 60초)
 
 
 // ── 승인 버튼 공용 ──

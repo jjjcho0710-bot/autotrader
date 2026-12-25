@@ -24,7 +24,7 @@ import redis.asyncio as aioredis
 from common.config import config, compute_total_pnl
 from common import strategy_audit
 from common import protective_rules
-from common.late_fill_tracker import late_fill_tracker_loop
+from common.late_fill_tracker import LATE_FILL_JOURNAL_DECISION, late_fill_tracker_loop
 from common.uncertain_order_tracker import uncertain_order_tracker_loop
 from common.migrations import run_migrations
 from common.market_calendar import is_trading_day, is_calendar_stale, CALENDAR_COVERS_THROUGH
@@ -282,6 +282,7 @@ async def startup():
     asyncio.create_task(late_fill_tracker_loop(
         redis_client, db_pool, _late_fill_get_filled_qty,
         lambda msg: _send_telegram(msg, dest="personal"),
+        _log_journal,  # [AT] fix/late-fill-journal-and-finalize-guard: 증분 체결도 매매일지에 1행
     ))
     asyncio.create_task(uncertain_order_tracker_loop(
         redis_client, db_pool, get_stock_positions, invalidate_stock_positions_cache,
@@ -1841,6 +1842,10 @@ async def _score_journal() -> str:
             best_by_symbol = {}
             for r in rows:
                 if closes.get(r["symbol"], 0) <= 0:
+                    continue
+                # 지연 추가체결 증분 행은 원 체결 판단의 일부라 대표 판단에서 뺀다(위 eval 갱신은 이미 끝남)
+                # ([AT] fix/late-fill-journal-and-finalize-guard)
+                if r["jarvis_decision"] == LATE_FILL_JOURNAL_DECISION:
                     continue
                 sym = r["symbol"]
                 cur = best_by_symbol.get(sym)
@@ -6956,6 +6961,10 @@ async def _log_journal(bot: str, symbol: str, name: str, action: str,
                         price: float, qty: float, source: str = "auto",
                         low_price: bool = False, surge_5d: bool = False):
     """매매일지: 모든 판단(EXECUTE/SKIP 포함)을 구조화 기록 — 학습의 원재료.
+
+    정본 구분([AT] fix/late-fill-journal-and-finalize-guard): 체결 수량·금액·손익의 정본은 trade_history이고,
+    trade_journal은 "판단 로그"(SKIP·차단 포함)다. 부분체결 후 늘어난 체결분은 common/late_fill_tracker가
+    jarvis_decision=EXECUTE_LATE_FILL_INCREMENT 1행으로 추가 기록한다(채점·원칙 성과·EXECUTE 집계 제외).
 
     low_price/surge_5d는 진입위험 관찰(shadow) 플래그([AT] feat/entry-risk-shadow) —
     stark/execution_guard.py가 체결 확정 시점에 넘겨준다. 매매 판단에는 쓰지 않는 관찰

@@ -17,6 +17,7 @@ stark_decisions의 매수 결정(EXECUTE/EXECUTE_SMALL, 옵션으로 SKIP)마다
   python scripts/decision_outcome_report.py --start 2026-11-04 --end 2026-12-24 --include-skip
   python scripts/decision_outcome_report.py --json --records > report.json   # 결정별 레코드 포함 JSON
   python scripts/decision_outcome_report.py --fallback-day-close             # 가격 없는 결정은 결정일 종가를 기준가로(표기됨)
+  python scripts/decision_outcome_report.py --dedupe-symbol-day --stop-sim 2.0   # 종목-일 중복 제거 + 손절(-2%) 반영 가상 결과
 
 계산 가정(출력에도 명시된다)
   - 진입가: 체결 평균가(trade_history BUY, 결정 후 --fill-window-min 분 이내) > 스냅샷 price > stark_decisions.price
@@ -52,6 +53,20 @@ PCT5_ORDER = ["<0", "0~5", "5~10", ">=10"]
 MKT_ORDER = ["<-1", "-1~+1", ">+1"]
 UNKNOWN = "(미상)"
 KOSPI_CODE = "0001"
+
+STOP_MIN_N = 10          # 손절 반영 표에서 이 미만이면 '표본부족'
+RSI_STRATEGY = "RSI반등"
+
+DEDUPE_ASSUMPTION = ("--dedupe-symbol-day: 모든 구간별 표를 종목-일(종목+결정일, 대상 봇은 stock_trader뿐) 단위 대표 결정 1건만 센다. "
+                     "대표 선택 규칙: 그날 체결된 결정이 있으면 그중 가장 이른 결정, 체결이 없으면 가장 이른 결정. "
+                     "체결 매칭·손익은 기존 로직 그대로이며 대표가 아닌 결정에 매칭된 체결은 집계에서 빠진다(건수를 표시).")
+STOP_ASSUMPTIONS = [
+    "--stop-sim: 진입가 대비 -PCT% 손절이 있다고 가정한 가상 결과. 결정 후 1~5거래일의 일봉 저가(stock_daily_ohlcv.low)만 사용(분봉 미사용). 결정 당일 봉은 진입 전 구간이 섞여 있어 쓰지 않는다.",
+    "손절 도달: 저가 <= 진입가*(1-PCT/100). 같은 날 고저 순서를 알 수 없으므로 손절 우선(보수적)으로 본다 — 그날 종가가 올랐어도 저가가 닿았으면 손절.",
+    "손절가는 -PCT%로 체결 가정. 그날 시가가 손절가 이하(갭하락)이면 시가 기준 수익률(더 낮음). 시가 컬럼이 비어 있으면 -PCT%로 가정하고 '시가가정' 건수로 표시.",
+    "손절 미도달이면 5거래일 종가 수익률. 저가 또는 5일 종가가 없어 판정할 수 없으면 제외(제외 사유 표시). 수수료·슬리피지·실제 손절 규칙(전략별/트레일링)은 반영하지 않는다.",
+    f"표본(손절 판정 가능 건수) {STOP_MIN_N} 미만 칸은 '표본부족'으로 표시한다(n은 표시).",
+]
 
 ASSUMPTIONS = [
     "가격 기준은 stock_daily_ohlcv 종가만 사용(분봉 stock_ohlcv 미사용).",
@@ -149,6 +164,53 @@ def pct5_from_bars(bars: Dict[date, float], d: date, ref_price: Optional[float])
     return None if not base or base <= 0 else (ref_price - base) / base * 100.0
 
 
+def simulate_stop(ohlc: Dict[date, Dict[str, Any]], d: date, entry: Optional[float], pct: float,
+                  r5: Optional[float]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """진입가 -pct% 손절 가정 시뮬레이션(일봉 저가만). 반환 (결과|None, 제외사유|None).
+    결과: ret(%), hit, hit_day, gap(시가 갭하락 체결), open_assumed(시가 없어 -pct% 가정)."""
+    if entry is None or entry <= 0:
+        return None, "no_entry_price"
+    stop_px = entry * (1.0 - pct / 100.0)
+    for k in range(1, 6):
+        bar = ohlc.get(shift_trading_day(d, k)) or {}
+        low = _f(bar.get("low"))
+        if low is None or low <= 0:
+            return None, "low_missing"
+        if low <= stop_px:  # 같은 날 고저 순서 불명 -> 손절 우선(보수적)
+            op = _f(bar.get("open"))
+            if op is None or op <= 0:
+                return {"ret": -pct, "hit": True, "hit_day": k, "gap": False, "open_assumed": True}, None
+            if op < stop_px:
+                return {"ret": ret_pct(op, entry), "hit": True, "hit_day": k, "gap": True, "open_assumed": False}, None
+            return {"ret": -pct, "hit": True, "hit_day": k, "gap": False, "open_assumed": False}, None
+    if r5 is None:
+        return None, "close5_missing"
+    return {"ret": r5, "hit": False, "hit_day": None, "gap": False, "open_assumed": False}, None
+
+
+def dedupe_representative(recs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """종목-일 대표 선택: 체결된 결정이 있으면 그중 가장 이른 것, 없으면 가장 이른 결정. 모든 레코드에 dedupe_rep 표시."""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for r in recs:
+        groups[(r["symbol"], r["date"])].append(r)
+    reps: List[Dict[str, Any]] = []
+    excluded = excluded_filled = 0
+    for g in groups.values():
+        g.sort(key=lambda r: r["decided_at"])
+        filled = [r for r in g if r["filled"]]
+        chosen = filled[0] if filled else g[0]
+        for r in g:
+            r["dedupe_rep"] = r is chosen
+            if r is not chosen:
+                excluded += 1
+                excluded_filled += 1 if r["filled"] else 0
+        reps.append(chosen)
+    reps.sort(key=lambda r: r["decided_at"])
+    return reps, {"before": len(recs), "after": len(reps), "excluded": excluded,
+                  "excluded_with_fills": excluded_filled, "symbol_days": len(groups),
+                  "rule": "체결된 결정 우선(가장 이른 체결 결정), 없으면 가장 이른 결정"}
+
+
 def match_fills(decisions: List[Dict[str, Any]], trades: List[Dict[str, Any]],
                 window_min: int = 10) -> Dict[Any, List[Dict[str, Any]]]:
     """BUY 체결 trade를 '그 시각 이전 window_min분 안의 가장 최근 EXECUTE 결정'에 배정한다(지연체결 포함)."""
@@ -227,7 +289,9 @@ def _surge_guard_price(d: Dict[str, Any], guard_rows: List[Dict[str, Any]]) -> T
 
 
 def build_records(decisions, guard_rows, trades, bars_by_symbol, index_by_date,
-                  window_min: int = 10, fallback_day_close: bool = False) -> List[Dict[str, Any]]:
+                  window_min: int = 10, fallback_day_close: bool = False,
+                  ohlc_by_symbol: Optional[Dict[str, Dict[date, Dict[str, Any]]]] = None,
+                  stop_sim: Optional[float] = None) -> List[Dict[str, Any]]:
     fills_by_dec = match_fills(decisions, trades, window_min)
     realized = match_realized(trades)
     recs: List[Dict[str, Any]] = []
@@ -312,6 +376,11 @@ def build_records(decisions, guard_rows, trades, bars_by_symbol, index_by_date,
         rz = _decision_realized(fills, realized)
         if fills and rz["status"] != "closed":
             missing["pnl"] = rz["status"]
+        sres = None
+        if stop_sim:
+            sres, swhy = simulate_stop((ohlc_by_symbol or {}).get(d["symbol"], {}), day, entry, stop_sim, fr["r5"])
+            if swhy:
+                missing["stop_sim"] = swhy
         rec = {
             "id": d["id"], "symbol": d["symbol"], "decision": d["decision"], "decided_at": d["decided_at"].isoformat(),
             "date": day.isoformat(), "strategy": strategy, "filled": bool(fills), "filled_qty": fq or None,
@@ -324,6 +393,10 @@ def build_records(decisions, guard_rows, trades, bars_by_symbol, index_by_date,
             "snapshot_v": snap_v, "sources": src, "missing": missing,
         }
         rec.update(fr)
+        if stop_sim:
+            rec.update(stop_ret=None if sres is None else sres["ret"], stop_hit=None if sres is None else sres["hit"],
+                       stop_day=None if sres is None else sres["hit_day"], stop_gap=bool(sres and sres["gap"]),
+                       stop_open_assumed=bool(sres and sres["open_assumed"]))
         recs.append(rec)
     return recs
 
@@ -408,14 +481,63 @@ def source_summary(recs: List[Dict[str, Any]]) -> Dict[str, Dict[str, int]]:
     return {k: dict(v) for k, v in out.items()}
 
 
-def build_report(decisions, guard_rows, trades, bars_by_symbol, index_by_date, params: Dict[str, Any]) -> Dict[str, Any]:
+def stop_row(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    sims = [r for r in recs if r.get("stop_ret") is not None]
+    n_sim = len(sims)
+    c5 = [r["r5"] for r in sims if r.get("r5") is not None]
+    return {"n": len(recs), "n_sim": n_sim, "insufficient": n_sim < STOP_MIN_N,
+            "stop_avg": _avg([r["stop_ret"] for r in sims]),
+            "hit_rate": (sum(1 for r in sims if r["stop_hit"]) / n_sim) if n_sim else None,
+            "close5_avg": _avg(c5), "gap_n": sum(1 for r in sims if r.get("stop_gap")),
+            "open_assumed_n": sum(1 for r in sims if r.get("stop_open_assumed"))}
+
+
+def build_stop_section(blocked: List[Dict[str, Any]], passed: List[Dict[str, Any]], pct: float) -> Dict[str, Any]:
+    """차단된 결정(가상)과 차단되지 않은 EXECUTE를 같은 묶음 기준으로 나란히 비교한다."""
+    def strat(r):
+        return r.get("strategy") or UNKNOWN
+    counts = Counter(strat(r) for r in blocked + passed)
+    others = [k for k, _ in counts.most_common() if k != RSI_STRATEGY]
+    groups: List[Tuple[str, Any]] = [("전체", lambda r: True),
+                                      (f"전체({RSI_STRATEGY} 제외)", lambda r: strat(r) != RSI_STRATEGY),
+                                      (f"전략 {RSI_STRATEGY}", lambda r: strat(r) == RSI_STRATEGY)]
+    groups += [(f"전략 {k}", (lambda kk: (lambda r: strat(r) == kk))(k)) for k in others]
+    for b in PCT5_ORDER + [UNKNOWN]:
+        pred = (lambda bb: (lambda r: (r.get("pct5_bucket") or UNKNOWN) == bb))(b)
+        if any(pred(r) for r in blocked + passed):
+            groups.append((f"pct5 {b}", pred))
+    rows = []
+    for label, pred in groups:
+        b_rows, p_rows = [r for r in blocked if pred(r)], [r for r in passed if pred(r)]
+        if not b_rows and not p_rows and label not in ("전체", f"전략 {RSI_STRATEGY}"):
+            continue
+        br, pr_ = stop_row(b_rows), stop_row(p_rows)
+        avoided = None if (br["insufficient"] or br["stop_avg"] is None) else -br["stop_avg"]
+        rows.append({"group": label, "blocked": br, "passed": pr_, "avoided_pp": avoided})
+    excl = Counter(r["missing"].get("stop_sim") for r in blocked + passed if r["missing"].get("stop_sim"))
+    return {
+        "pct": pct,
+        "note": (f"-{pct:g}% 손절을 가정한 5거래일 가상 결과. '차단효과'는 차단 결정의 손절 반영 평균 수익률의 부호를 뒤집은 값"
+                 "(양수 = 차단으로 피한 평균 손실, %p). 종목-일 단위 결정, 체결 없는 가상 수익률이다."),
+        "min_n": STOP_MIN_N, "rows": rows, "exclusions": dict(excl),
+    }
+
+
+def build_report(decisions, guard_rows, trades, bars_by_symbol, index_by_date, params: Dict[str, Any],
+                 ohlc_by_symbol: Optional[Dict[str, Dict[date, Dict[str, Any]]]] = None) -> Dict[str, Any]:
     exec_decisions = [d for d in decisions if d["decision"] in EXEC_DECISIONS]
     skip_decisions = [d for d in decisions if d["decision"] == "SKIP"]
     wf, fb = params.get("fill_window_min", 10), params.get("fallback_day_close", False)
-    recs = build_records(exec_decisions, guard_rows, trades, bars_by_symbol, index_by_date, wf, fb)
+    stop_pct = params.get("stop_sim")
+    recs_all = build_records(exec_decisions, guard_rows, trades, bars_by_symbol, index_by_date, wf, fb,
+                             ohlc_by_symbol=ohlc_by_symbol, stop_sim=stop_pct)
+    recs, dedupe_info = recs_all, None
+    if params.get("dedupe_symbol_day"):
+        recs, dedupe_info = dedupe_representative(recs_all)
+    extra = ([DEDUPE_ASSUMPTION] if dedupe_info else []) + (STOP_ASSUMPTIONS if stop_pct else [])
     report: Dict[str, Any] = {
         "params": {k: (v.isoformat() if isinstance(v, date) else v) for k, v in params.items()},
-        "assumptions": ASSUMPTIONS,
+        "assumptions": ASSUMPTIONS + extra,
         "totals": aggregate(recs),
         "tables": {
             "strategy": group_table(recs, "strategy"),
@@ -435,6 +557,10 @@ def build_report(decisions, guard_rows, trades, bars_by_symbol, index_by_date, p
     }
     passed = dedupe_symbol_day([r for r in recs if not r["surge_blocked"]])
     report["control"] = {"execute_not_surge_blocked": _forward_only_row("EXECUTE(차단 아님, 종목-일)", passed)}
+    if dedupe_info:
+        report["dedupe"] = dedupe_info
+    if stop_pct:
+        report["stop_sim"] = build_stop_section(surge, passed, stop_pct)
     if params.get("include_skip"):
         srecs = _build_skip_records(skip_decisions, bars_by_symbol, index_by_date, fb)
         report["skip_control"] = {
@@ -442,7 +568,7 @@ def build_report(decisions, guard_rows, trades, bars_by_symbol, index_by_date, p
             "table": forward_table(dedupe_symbol_day(srecs)),
             "exclusions": exclusion_summary(srecs),
         }
-    report["records"] = recs
+    report["records"] = recs_all
     return report
 
 
@@ -493,13 +619,38 @@ def _fwd_table(title: str, rows: List[Dict[str, Any]], first: str = "구분") ->
     return f"### {title}\n\n" + _md(hdr, body)
 
 
+def _stop_cell(row: Dict[str, Any], field: str) -> str:
+    if row["insufficient"]:
+        return "표본부족"
+    if field == "hit_rate":
+        return "-" if row["hit_rate"] is None else f"{row['hit_rate'] * 100:.0f}%"
+    return _p(row[field])
+
+
+def _stop_table(st: Dict[str, Any]) -> str:
+    hdr = ["구분", "차단 표본(판정/전체)", "차단 손절반영 5일", "차단 손절도달", "차단 단순 5일종가",
+           "미차단 표본(판정/전체)", "미차단 손절반영 5일", "미차단 손절도달", "미차단 단순 5일종가", "차단효과(%p)"]
+    body = []
+    for r in st["rows"]:
+        b, p = r["blocked"], r["passed"]
+        body.append([r["group"], f"{b['n_sim']}/{b['n']}", _stop_cell(b, "stop_avg"), _stop_cell(b, "hit_rate"),
+                     _stop_cell(b, "close5_avg"), f"{p['n_sim']}/{p['n']}", _stop_cell(p, "stop_avg"),
+                     _stop_cell(p, "hit_rate"), _stop_cell(p, "close5_avg"),
+                     "표본부족" if b["insufficient"] else ("-" if r["avoided_pp"] is None else f"{r['avoided_pp']:+.2f}")])
+    return _md(hdr, body)
+
+
 def render_markdown(rep: Dict[str, Any]) -> str:
     p, t = rep["params"], rep["totals"]
     parts = [f"# 자비스 결정 사후 결과 리포트 ({p['start']} ~ {p['end']})", "",
              f"- 대상: EXECUTE/EXECUTE_SMALL 매수 결정 {t['n']}건 (체결 {t['filled']}, 청산·pnl 확인 {t['closed']}, 손절 {t['stop_loss']})"
              + (", SKIP 대조군 포함" if p.get("include_skip") else ""),
-             f"- 지연체결 매칭 창: {p.get('fill_window_min', 10)}분, 결정일 종가 대체: {'켬' if p.get('fallback_day_close') else '끔'}",
-             "", "## 가정", ""] + [f"- {a}" for a in rep["assumptions"]] + [""]
+             f"- 지연체결 매칭 창: {p.get('fill_window_min', 10)}분, 결정일 종가 대체: {'켬' if p.get('fallback_day_close') else '끔'}"]
+    if "dedupe" in rep:
+        dd = rep["dedupe"]
+        parts.append(f"- 종목-일 중복 제거: 켬 — {dd['symbol_days']}개 종목-일, 결정 {dd['before']}건 중 대표 {dd['after']}건만 집계, "
+                     f"중복 제외 {dd['excluded']}건(그중 체결 있던 결정 {dd['excluded_with_fills']}건은 손익 집계에서 빠짐). 대표 규칙: {dd['rule']}")
+    parts += ["", "## 가정", ""] + [f"- {a}" for a in rep["assumptions"]] + [""]
     parts += ["## 구간별 기대값", "", _main_table("전체", [dict(key="전체", **t)], "구분"), "",
               _main_table("전략별", rep["tables"]["strategy"], "전략"), "",
               _main_table("가격대별", rep["tables"]["price_band"], "가격대"), "",
@@ -509,6 +660,14 @@ def render_markdown(rep: Dict[str, Any]) -> str:
     parts += ["## surge_block 차단 결정의 가상 결과", "", sh["note"], "",
               _fwd_table("전체/전략별", sh["table"]), "", _fwd_table("pct5 구간별", sh["pct5_buckets"], "pct5"), "",
               _fwd_table("참고: 차단되지 않은 EXECUTE", [rep["control"]["execute_not_surge_blocked"]]), ""]
+    if "stop_sim" in rep:
+        st = rep["stop_sim"]
+        parts += [f"## 손절 반영 가상 결과 (-{st['pct']:g}%)", "", st["note"], "", _stop_table(st), ""]
+        if st["exclusions"]:
+            parts += ["손절 판정 제외 사유: " + ", ".join(f"{k} {v}건" for k, v in st["exclusions"].items()), ""]
+        gap = sum(r["blocked"]["gap_n"] + r["passed"]["gap_n"] for r in st["rows"][:1])
+        oa = sum(r["blocked"]["open_assumed_n"] + r["passed"]["open_assumed_n"] for r in st["rows"][:1])
+        parts += [f"(전체 기준 갭하락 시가체결 {gap}건, 시가 없어 -{st['pct']:g}% 가정 {oa}건. '표본부족'은 판정 가능 건수 {st['min_n']} 미만)", ""]
     if "skip_control" in rep:
         sc = rep["skip_control"]
         parts += ["## SKIP 대조군", "", sc["note"], "", _fwd_table("SKIP 결정", sc["table"]), ""]
@@ -548,7 +707,7 @@ SQL_TRADES = """
     ORDER BY ts, id
 """
 SQL_BARS = """
-    SELECT symbol, ts AS d, close FROM stock_daily_ohlcv
+    SELECT symbol, ts AS d, open, low, close FROM stock_daily_ohlcv
     WHERE symbol = ANY($1::text[]) AND ts >= $2 AND close IS NOT NULL
 """
 SQL_INDEX = """
@@ -561,7 +720,7 @@ def _scrub(msg: str, dsn: str) -> str:
     return msg.replace(dsn, "<db-url>") if dsn else msg
 
 
-async def fetch_data(dsn: str, start: date, end: date, include_skip: bool) -> Dict[str, Any]:
+async def fetch_data(dsn: str, start: date, end: date, include_skip: bool) -> Dict[str, Any]:  # noqa: C901
     import asyncpg  # 서비스 이미지와 같은 드라이버
     ssl_mode = os.getenv("AUTOTRADER_DB_SSL") or None
     kw = {"ssl": ssl_mode} if ssl_mode else {}
@@ -579,9 +738,11 @@ async def fetch_data(dsn: str, start: date, end: date, include_skip: bool) -> Di
         trades = [dict(r) for r in await conn.fetch(SQL_TRADES, t0 - timedelta(days=60))]
         symbols = sorted({d["symbol"] for d in decisions})
         bars: Dict[str, Dict[date, float]] = defaultdict(dict)
+        ohlc: Dict[str, Dict[date, Dict[str, Any]]] = defaultdict(dict)
         for r in await conn.fetch(SQL_BARS, symbols, start - timedelta(days=20)):
             d = r["d"].date() if hasattr(r["d"], "date") else r["d"]
             bars[r["symbol"]][d] = float(r["close"])
+            ohlc[r["symbol"]][d] = {"open": _f(r["open"]), "low": _f(r["low"]), "close": float(r["close"])}
         index: Dict[Tuple[date, str], float] = {}
         warn = None
         try:
@@ -590,7 +751,7 @@ async def fetch_data(dsn: str, start: date, end: date, include_skip: bool) -> Di
                     index[(r["d"], str(r["index_code"]))] = float(r["change_rate"])
         except Exception as e:  # 권한 없음 등 — 스냅샷 kospi_rate로 폴백
             warn = f"market_index_daily 조회 불가({type(e).__name__}) — 스냅샷 kospi_rate만 사용"
-        return {"decisions": decisions, "guards": guards, "trades": trades, "bars": bars, "index": index, "warn": warn}
+        return {"decisions": decisions, "guards": guards, "trades": trades, "bars": bars, "ohlc": ohlc, "index": index, "warn": warn}
     finally:
         await conn.close()
 
@@ -604,10 +765,16 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--json", action="store_true", help="마크다운 대신 JSON 출력")
     ap.add_argument("--records", action="store_true", help="--json에 결정별 레코드 포함")
     ap.add_argument("--fill-window-min", type=int, default=10, help="결정 후 체결로 매칭할 최대 분(기본 10)")
+    ap.add_argument("--dedupe-symbol-day", action="store_true",
+                    help="모든 표를 종목-일 대표 결정 1건만 집계(체결 우선, 없으면 가장 이른 결정). 기본 off")
+    ap.add_argument("--stop-sim", type=float, default=None, metavar="PCT",
+                    help="진입가 대비 -PCT%% 손절 가정 가상 결과(일봉 저가, 권장 2.0). 기본 off")
     ap.add_argument("--fallback-day-close", action="store_true", help="가격이 없는 결정은 결정일 종가를 기준가로 사용")
     a = ap.parse_args(argv)
     if a.start > a.end:
         ap.error("--start가 --end보다 늦습니다")
+    if a.stop_sim is not None and not (0 < a.stop_sim < 100):
+        ap.error("--stop-sim은 0~100 사이 값(예: 2.0)이어야 합니다")
     return a
 
 
@@ -626,7 +793,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[경고] {data['warn']}", file=sys.stderr)
     params = {"start": a.start, "end": a.end, "include_skip": a.include_skip,
               "fill_window_min": a.fill_window_min, "fallback_day_close": a.fallback_day_close}
-    rep = build_report(data["decisions"], data["guards"], data["trades"], data["bars"], data["index"], params)
+    if a.dedupe_symbol_day:
+        params["dedupe_symbol_day"] = True
+    if a.stop_sim:
+        params["stop_sim"] = a.stop_sim
+    rep = build_report(data["decisions"], data["guards"], data["trades"], data["bars"], data["index"], params,
+                       ohlc_by_symbol=data["ohlc"])
     print(to_json(rep, a.records) if a.json else render_markdown(rep))
     return 0
 

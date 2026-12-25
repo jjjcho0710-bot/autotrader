@@ -24,6 +24,7 @@ from typing import Any, Dict, Optional
 
 from common.config import config
 from common.fill_recording import partial_fill_note, resolve_fill_price, resolve_filled_quantity
+from common.decision_fill_link import link_fill
 from common.late_fill_tracker import register_partial_fill
 from common.market_calendar import is_trading_day
 from common.position_sizing import compute_projected_weight_pct, max_qty_within_cap
@@ -963,6 +964,7 @@ async def reconcile_uncertain_order(
     bot: str = "", name: str = "", qty: float = 0, price: float = 0,
     strategy: str = "", reason: str = "", reply: str = "",
     order_no: Optional[str] = None, pre_avg_price: Optional[float] = None,
+    decision_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """_kis_stock_order가 uncertain(응답 불명) 결과를 반환했을 때, 주문 전 보유 수량(pre_qty)과
     wait_sec 후 재조회한 보유 수량을 비교해 실제 체결 여부를 판정한다. 캐시(메모리+redis)를
@@ -1013,7 +1015,7 @@ async def reconcile_uncertain_order(
                 redis, symbol=symbol, name=name, is_buy=is_buy, bot=bot,
                 pre_qty=pre_qty, qty=qty, price=price, strategy=strategy,
                 reason=reason, reply=reply, order_no=order_no,
-                pre_avg_price=pre_avg_price,
+                pre_avg_price=pre_avg_price, decision_id=decision_id,
             )
 
     result: Dict[str, Any] = {"status": status}
@@ -1141,7 +1143,7 @@ async def _finalize_filled_order(
     save_trade_memory_fn, invalidate_cache_fn, label: str = "완료",
     send_channel_fn: Optional[Any] = None, requested_qty: Optional[float] = None,
     order_no: Optional[str] = None, avg_fill_price: Optional[float] = None,
-    low_price: bool = False, surge_5d: bool = False,
+    low_price: bool = False, surge_5d: bool = False, decision_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """체결이 확인된 주문(정상 성공 또는 응답불명→보유수량 재확인으로 체결 확정)의 공통
     후처리: in-flight 기록, pnl 계산, trade_history/매매일지 기록, 텔레그램 보고, 캐시 무효화.
@@ -1188,7 +1190,14 @@ async def _finalize_filled_order(
             redis, order_no=order_no, symbol=symbol, side=action.upper(), bot=bot,
             requested_qty=requested_qty, recorded_qty=qty, strategy=strategy,
             price=price, cost_basis_avg_price=pre_avg_price if not is_buy else None,
+            decision_id=decision_id if is_buy else None,
         )
+    if is_buy and decision_id and pool is not None and qty > 0:
+        # [AT] feat/decision-fill-link: 체결 결과를 원 결정 행(features_json.fill)에 연결. 예외를 던지지 않는다.
+        await link_fill(
+            pool, symbol=symbol, side="buy", strategy=strategy, decision_id=decision_id,
+            filled_qty=qty, avg_price=price, late=False,
+            source="immediate" if label == "완료" else "recon")
     label_text = "일부 체결" if fill_note else label
     emoji = "📈" if action == "buy" else "📉"
     msg = (
@@ -1634,6 +1643,7 @@ async def execute(
                 invalidate_cache_fn=invalidate_cache_fn, send_channel_fn=send_channel_fn,
                 order_no=order.get("order_no"), avg_fill_price=order.get("avg_fill_price"),
                 low_price=entry_risk["low_price"], surge_5d=entry_risk["surge_5d"],
+                decision_id=(decision or {}).get("decision_id"),
             )
 
         if order.get("uncertain") or order.get("fill_unconfirmed"):
@@ -1646,7 +1656,7 @@ async def execute(
                 invalidate_cache_fn=invalidate_cache_fn, redis=redis,
                 bot=bot, name=name, qty=qty, price=price, strategy=strategy,
                 reason=reason, reply=reply, order_no=order.get("order_no"),
-                pre_avg_price=pre_avg_price,
+                pre_avg_price=pre_avg_price, decision_id=(decision or {}).get("decision_id"),
             )
             if recon["status"] == "filled":
                 diff_qty = recon.get("qty_diff") or qty
@@ -1659,6 +1669,7 @@ async def execute(
                     invalidate_cache_fn=invalidate_cache_fn, label="체결 확인(응답 지연)",
                     send_channel_fn=send_channel_fn,
                     low_price=entry_risk["low_price"], surge_5d=entry_risk["surge_5d"],
+                    decision_id=(decision or {}).get("decision_id"),
                 )
             reason_text = "주문 결과 불명 — 보유 수량 변화 없음"
             logger.warning(f"⚠️ {reason_text}: {symbol}")

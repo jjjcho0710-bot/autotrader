@@ -153,19 +153,10 @@ def build_outcome_patch(signal: Dict[str, Any], decision: Optional[Dict[str, Any
 
 
 async def merge_decision_features(pool: Any, decision_id: Optional[int], patch: Dict[str, Any]) -> bool:
-    """stark_decisions.features_json에 patch를 병합한다(JSONB ||, 같은 키는 patch가 덮어씀). 실패해도 False만 반환."""
-    if pool is None or not decision_id or not patch:
-        return False
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE stark_decisions SET features_json = COALESCE(features_json, '{}'::jsonb) || $2::jsonb "
-                "WHERE id = $1",
-                decision_id, json.dumps(patch, ensure_ascii=False, default=str))
-        return True
-    except Exception as e:
-        logger.warning(f"결정 스냅샷 병합 실패(무시) [id={decision_id}]: {e}")
-        return False
+    """stark_decisions.features_json에 patch를 병합한다(JSONB ||, 같은 키는 patch가 덮어씀). 실패해도 False만 반환.
+    구현은 common.decision_fill_link.merge_features와 공유한다([AT] feat/decision-fill-link — 체결 결과 병합도 같은 UPDATE를 쓴다)."""
+    from common.decision_fill_link import merge_features
+    return await merge_features(pool, decision_id, patch)
 
 
 async def finalize(pool: Any, decision: Optional[Dict[str, Any]], signal: Dict[str, Any],

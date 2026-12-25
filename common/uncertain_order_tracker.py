@@ -71,7 +71,7 @@ async def register_uncertain_order(
     redis: Any, *, symbol: str, name: str, is_buy: bool, bot: str,
     pre_qty: Optional[float], qty: float, price: float, strategy: str,
     reason: str = "", reply: str = "", order_no: Optional[str] = None,
-    pre_avg_price: Optional[float] = None,
+    pre_avg_price: Optional[float] = None, decision_id: Optional[int] = None,
 ) -> None:
     """reconcile_uncertain_order의 즉시 확인(4초)으로도 체결 여부를 판정 못 했을 때 등록한다.
     pre_qty가 없으면(주문 전 보유 현황 조회 자체가 실패) 비교 기준이 없어 등록하지 않는다
@@ -84,7 +84,7 @@ async def register_uncertain_order(
         "symbol": symbol, "name": name, "side": side, "bot": bot,
         "pre_qty": pre_qty, "qty": qty, "price": price, "strategy": strategy,
         "reason": reason, "reply": reply, "order_no": order_no,
-        "pre_avg_price": pre_avg_price,
+        "pre_avg_price": pre_avg_price, "decision_id": decision_id,  # [AT] feat/decision-fill-link
         "registered_at": registered_at, "checkpoint_idx": 0,
     }
     key = f"{UNCERTAIN_ORDER_KEY_PREFIX}{order_no or int(registered_at * 1000)}"
@@ -291,6 +291,17 @@ async def _finalize_confirmed(
             )
         except Exception as e:
             logger.warning(f"불명 주문 지연 체결 알림 실패(무시) [{symbol}]: {e}")
+
+    # [AT] feat/decision-fill-link: 체결이 확정됐으면 원 결정 행(features_json.fill)에 연결한다(관찰 전용,
+    # 실패해도 로그만 — link_fill이 예외를 던지지 않지만 만일을 위해 한 번 더 감싼다).
+    try:
+        from common.decision_fill_link import link_fill
+        await link_fill(
+            pool, symbol=symbol, side=side, strategy=strategy, decision_id=ctx.get("decision_id"),
+            filled_qty=qty_diff, avg_price=price, late=True, source="uncertain",
+            order_ts=ctx.get("registered_at"))
+    except Exception as e:
+        logger.warning(f"불명 주문 체결→결정 연결 실패(무시) [{symbol}]: {e}")
 
     if redis is not None:
         try:

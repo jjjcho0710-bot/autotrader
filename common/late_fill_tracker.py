@@ -27,7 +27,7 @@ LATE_FILL_KEY_TTL_SEC = 6 * 3600  # 프로세스 재시작 등으로 추적이 �
 async def register_partial_fill(
     redis: Any, *, order_no: str, symbol: str, side: str, bot: str,
     requested_qty: float, recorded_qty: float, strategy: str, price: float,
-    cost_basis_avg_price: Optional[float] = None,
+    cost_basis_avg_price: Optional[float] = None, decision_id: Optional[int] = None,
 ) -> None:
     """부분체결로 trade_history에 recorded_qty만 기록한 주문을 후속 추적 대상으로 등록한다.
     이미 주문 수량만큼 다 기록됐으면(recorded_qty >= requested_qty) 등록하지 않는다.
@@ -41,6 +41,7 @@ async def register_partial_fill(
         "requested_qty": requested_qty, "recorded_qty": recorded_qty,
         "strategy": strategy, "price": price,
         "cost_basis_avg_price": cost_basis_avg_price,
+        "decision_id": decision_id,  # [AT] feat/decision-fill-link: 체결 결과를 결정 행에 연결(없을 수 있음)
         "registered_at": _time.time(), "post_close_check_done": False,
     }
     try:
@@ -100,6 +101,15 @@ async def _poll_one(
                 return  # 기록 실패 시 recorded_qty를 올리지 않아야 다음 주기에 재시도된다
         recorded_qty = filled_qty
         ctx["recorded_qty"] = recorded_qty
+        # [AT] feat/decision-fill-link: 추가 체결 누계를 원 결정 행에 반영(매수만, 관찰 전용 — 실패해도 로그만).
+        try:
+            from common.decision_fill_link import link_fill
+            await link_fill(
+                pool, symbol=symbol, side=side, strategy=strategy, decision_id=ctx.get("decision_id"),
+                filled_qty=filled_qty, avg_price=price, late=True, source="late_fill",
+                order_ts=ctx.get("registered_at"))
+        except Exception as e:
+            logger.warning(f"지연 추가체결 체결→결정 연결 실패(무시) [{symbol}] 주문 {order_no}: {e}")
         try:
             await send_telegram_fn(
                 f"➕ <b>추가 체결 [{symbol}]</b> +{increment:.0f}주 "

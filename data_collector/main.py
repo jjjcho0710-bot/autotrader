@@ -14,6 +14,7 @@ from common.database import db, cache
 from common.market_calendar import is_trading_day, is_calendar_stale, CALENDAR_COVERS_THROUGH
 from collectors.kis_collector import KISCollector
 from collectors.daily_collector import DailyCollector
+from collectors.index_collector import IndexCollector
 
 # ── 장 시간 수집 윈도우(KST) ──────────────────────────────
 # KIS 모의투자 호출 한도를 dashboard/stock-trader/data-collector가 한 앱키로
@@ -60,6 +61,7 @@ class DataCollector:
         self.running = False
         self.kis = KISCollector()
         self.daily = DailyCollector()
+        self.index = IndexCollector(self.daily)  # [AT] feat/market-index-daily
         self.last_daily_collect = None
         self._last_should_collect = None  # 장중/장외 전환 로그를 1줄만 남기기 위한 이전 상태
         self._calendar_stale_warned_date = None  # 달력 커버 범위 초과 경고, 하루 1회만 로그
@@ -197,6 +199,14 @@ class DataCollector:
                     await self.daily.collect_all()
                     self.last_daily_collect = now
                     logger.info("✅ 일봉 + 지표 수집 완료")
+
+                    # KOSPI/KOSDAQ 일별 지수 저장([AT] feat/market-index-daily) — 거래일에만 저장하고
+                    # (일봉 게이트의 거래일 검사 유무와 무관하게 자체 검사), 실패해도 이후 수집을 막지 않는다.
+                    if is_trading_day(now_kst.date()):
+                        try:
+                            await self.index.collect_daily(now_kst.date())
+                        except Exception as e:
+                            logger.warning(f"지수 일별 수집 오류(무시, 일봉 수집은 계속): {e}")
 
                     # 수급 데이터 수집 (일봉 수집 후)
                     try:

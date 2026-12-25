@@ -75,7 +75,7 @@ async def decide(signal: Dict[str, Any], prompt: str, *, ask_llm_fn, pool: Any =
     if confidence is None:
         confidence = _VERDICT_CONFIDENCE.get(decision_label, _VERDICT_CONFIDENCE["SKIP"])
 
-    await log_decision(
+    decision_id = await log_decision(
         pool, symbol, decision_label,
         name=name,
         confidence=confidence,
@@ -95,4 +95,5 @@ async def decide(signal: Dict[str, Any], prompt: str, *, ask_llm_fn, pool: Any =
         "ai_failed": ai_failed,
         "source": source,
         "confidence": confidence,
+        "decision_id": decision_id,  # [AT] feat/decision-feature-snapshot: 사후 병합용(없으면 None)
     }

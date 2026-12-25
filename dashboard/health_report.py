@@ -256,6 +256,14 @@ async def _section_scan_detail(redis: Any, today: date) -> Dict[str, Any]:
         return {"total": None, "fail": None, "fetch_elapsed": None}
 
 
+async def _section_short_history(redis: Any, today: date) -> Dict[str, Any]:
+    """l) 일봉 21행 미만으로 신호 계산이 건너뛰어진 종목 — stock_trader가 기록한
+    health:short_history:YYYY-MM-DD(집합)를 읽기만 한다([AT] fix/scan-surge-prefilter-and-collect-gate)."""
+    members = await redis.smembers(f"health:short_history:{today.isoformat()}")
+    syms = sorted((m if isinstance(m, str) else m.decode()) for m in (members or []))
+    return {"count": len(syms), "symbols": syms}
+
+
 async def _section_token_reissue(redis: Any, today: date) -> Dict[str, Any]:
     """f) 포지션 조회 토큰 재발급 횟수 — _get_stock_positions_raw가 기록한
     health:token_reissue:YYYY-MM-DD를 읽기만 한다."""
@@ -456,6 +464,8 @@ async def build_health_report(
         "scan_timing", _section_scan_timing(redis, today))
     sections["scan_detail"] = await _run_section(
         "scan_detail", _section_scan_detail(redis, today))
+    sections["short_history"] = await _run_section(
+        "short_history", _section_short_history(redis, today))
     sections["token_reissue"] = await _run_section(
         "token_reissue", _section_token_reissue(redis, today))
     sections["stop_loss_pnl"] = await _run_section(
@@ -577,6 +587,12 @@ async def build_health_report(
         "k) 무거래 점검:", nt,
         lambda d: (f"{d['days'][0]}~{d['days'][-1]} 승인 판단 {d['exec_decisions']}건 / BUY 체결 {d['buy_fills']}건"
                    + (" ⚠️ 승인 판단은 있는데 체결 0건" if d.get("warn") else ""))
+    ))
+    sh = sections["short_history"]
+    lines.append(_fmt_section_line(
+        "l) 일봉 21행 미만 skip:", sh,
+        lambda d: (f"{d['count']}종목 ({', '.join(d['symbols'][:5])}"
+                   + (f" 외 {d['count'] - 5}" if d["count"] > 5 else "") + ")") if d["count"] else "0종목"
     ))
 
     return {"text": "\n".join(lines), "status": status, "issues": issues, "sections": sections}

@@ -188,12 +188,13 @@ class DataCollector:
                     if _in_collect_window(now_kst):
                         await self._check_insert_stall(now_kst, inserted)
 
-                # 일봉 수집 (하루 1번 서버 시간 16:00 이후) — 장 시간(창) 검사와는 무관하지만
-                # 거래일(평일 + 비휴장일)에만 돈다([AT] fix/scan-surge-prefilter-and-collect-gate:
-                # 토·일·휴장일에는 같은 행을 다시 upsert할 뿐이라 KIS 호출만 낭비했다).
-                # 거래일 판정은 분봉 게이트(_in_collect_window)와 같은 is_trading_day를 쓰고 KST 날짜 기준이다.
-                # 서버 TZ가 UTC면 이 조건은 KST 01:00에 동작한다(변경 없음).
-                if (now.hour >= 16 and is_trading_day(now_kst.date()) and
+                # 일봉 수집 (하루 1번, 서버 로컬 16:00 이후) — 장 시간(창) 검사와는 무관하다.
+                # 의도: "수집 대상 봉의 날짜 D가 거래일이면, D일 16시(서버 로컬) 이후 실행에서 수집".
+                # 거래일 판정은 서버 로컬 now.date() 기준이다(now_kst가 아님). 운영 서버는 UTC라
+                # 금요일 16:00 UTC(= 토 01:00 KST) 실행이 금요일 봉을 받는 필수 실행이고, 일요일 16:00 UTC
+                # (= 월 01:00 KST)·휴장일 16:00 UTC 실행은 받을 봉이 없어 건너뛴다. 서버 TZ가 KST여도
+                # 같은 식이 맞다. ([AT] fix/scan-surge-prefilter-and-collect-gate)
+                if (now.hour >= 16 and is_trading_day(now.date()) and
                     (self.last_daily_collect is None or
                      self.last_daily_collect.date() < now.date())):
                     logger.info("📅 일봉 + 지표 수집 시작")

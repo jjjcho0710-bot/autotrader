@@ -4,9 +4,11 @@ tests/test_market_index_daily.py - [AT] feat/market-index-daily
 검증: upsert 멱등(같은 (date,index_code) 재실행해도 1행, 값은 갱신), KIS 소스 실패 시 지수별 독립 실패·예외 없음,
 data_collector 일봉 게이트 안에서만 지수 수집(거래일 아님/16시 전 미수집), 지수 수집 예외가 일봉 수집을 막지 않음,
 백필 멱등·구간 필터·dry-run·소스 실패 격리.
+지수 날짜·거래일 판정은 서버 로컬 now.date() 기준(D일 종가는 D일로 기록). 운영 서버는 UTC다 — 일봉 행의
+최초 insert가 D+1일 01:00~01:04 KST(= D일 16:00 UTC). KST 가정 테스트는 유지하고 UTC 서버 케이스를 추가했다.
 """
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timezone as dt_timezone
 from unittest.mock import AsyncMock, patch
 
 from tests.test_data_collector_market_hours import (  # noqa: F401  (런타임 스텁 설치 + 모듈 로드)
@@ -224,10 +226,47 @@ class TestCollectorGateIntegration(unittest.IsolatedAsyncioTestCase):
             self.c.running = True
             await self.c._loop()
 
-    async def test_trading_day_after_16_collects_index_with_kst_date(self):
+    async def test_kst_server_trading_day_after_16_collects_index(self):
         await self._cycle(2026, 12, 18, 16, 30)
         self.c.daily.collect_all.assert_awaited_once()
         self.c.index.collect_daily.assert_awaited_once_with(date(2026, 12, 18))
+
+    async def _cycle_utc(self, y, m, d, hh, mm):
+        utc_now = datetime(y, m, d, hh, mm, 0)  # 서버 로컬(naive) = UTC 벽시계
+
+        def fake_now(tz=None):
+            return utc_now if tz is None else utc_now.replace(tzinfo=dt_timezone.utc).astimezone(tz)
+
+        async def fake_sleep(_s):
+            self.c.running = False
+
+        with patch.object(data_collector_main, "datetime") as mdt, \
+             patch("asyncio.sleep", new=fake_sleep), \
+             patch.object(data_collector_main.cache, "set_bot_status", new=AsyncMock()):
+            mdt.now.side_effect = fake_now
+            self.c.running = True
+            await self.c._loop()
+
+    async def test_utc_friday_16_records_friday_close_as_friday(self):
+        await self._cycle_utc(2026, 12, 18, 16, 0)  # 금 16:00 UTC = 토 01:00 KST
+        self.c.index.collect_daily.assert_awaited_once_with(date(2026, 12, 18))
+
+    async def test_utc_sunday_and_holiday_16_skip_index(self):
+        for args in [(2026, 12, 20, 16, 0), (2026, 12, 19, 16, 0), (2026, 12, 25, 16, 0), (2026, 12, 18, 15, 59)]:
+            self.c.index.reset_mock()
+            self.c.running = False
+            await self._cycle_utc(*args)
+            self.c.index.collect_daily.assert_not_awaited()
+
+    async def test_utc_eve_of_holiday_records_dec24(self):
+        await self._cycle_utc(2026, 12, 24, 16, 0)  # 12/24(목) 종가 = 12/25 01:00 KST 실행
+        self.c.index.collect_daily.assert_awaited_once_with(date(2026, 12, 24))
+
+    async def test_utc_index_failure_does_not_stop_daily_collection(self):
+        self.c.index.collect_daily.side_effect = RuntimeError("지수 소스 장애")
+        await self._cycle_utc(2026, 12, 18, 16, 0)
+        self.c.daily.collect_all.assert_awaited_once()
+        self.assertIsNotNone(self.c.last_daily_collect)
 
     async def test_non_trading_days_and_before_16_skip_index(self):
         for args in [(2026, 12, 19, 16, 30), (2026, 12, 25, 16, 30), (2026, 12, 18, 15, 59)]:

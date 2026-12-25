@@ -200,11 +200,13 @@ class DataCollector:
                     self.last_daily_collect = now
                     logger.info("✅ 일봉 + 지표 수집 완료")
 
-                    # KOSPI/KOSDAQ 일별 지수 저장([AT] feat/market-index-daily) — 거래일에만 저장하고
-                    # (일봉 게이트의 거래일 검사 유무와 무관하게 자체 검사), 실패해도 이후 수집을 막지 않는다.
-                    if is_trading_day(now_kst.date()):
+                    # KOSPI/KOSDAQ 일별 지수 저장([AT] feat/market-index-daily) — 일봉과 같은 기준으로
+                    # 서버 로컬 now.date()(= 수집 대상 봉의 날짜 D)가 거래일일 때만 D일 종가를 D일로 기록한다
+                    # (일봉 게이트의 거래일 검사 유무와 무관하게 자체 검사). 운영 서버는 UTC라 금요일 16:00 UTC
+                    # (토 01:00 KST) 실행이 금요일 종가를 받는다. 실패해도 이후 수집을 막지 않는다.
+                    if is_trading_day(now.date()):
                         try:
-                            await self.index.collect_daily(now_kst.date())
+                            await self.index.collect_daily(now.date())
                         except Exception as e:
                             logger.warning(f"지수 일별 수집 오류(무시, 일봉 수집은 계속): {e}")
 

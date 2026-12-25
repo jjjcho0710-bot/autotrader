@@ -422,65 +422,211 @@ async def check_momentum(
 
 
 SURGE_BLOCK_BARS = 7  # 오늘 봉이 섞여 있어도 직전 5거래일 종가를 확보하기 위한 조회 개수
+SURGE_KIS_TIMEOUT_DEFAULT_SEC = 6.0
+SURGE_KIS_ATTEMPTS = 2  # 첫 시도 + 실패 시 1회 재시도
+SURGE_DATA_UNAVAILABLE = "surge_data_unavailable"
 
 
-async def _fetch_kis_bars_for_surge(symbol: str, limit: int) -> tuple:
-    """DB 일봉이 부족/stale일 때 KIS 일봉으로 (closes, latest_date) 대체 조회([AT] feat/protective-rules).
-    캐시를 쓰지 않는다(오늘 봉이 섞이면 장중 가격이 캐시에 굳으므로). 타임아웃 3초, 실패는 ([], None)."""
-    if not config.kis_app_key or not config.kis_app_secret:
-        return [], None
+def surge_kis_timeout_sec() -> float:
+    """env SURGE_KIS_TIMEOUT_SEC(기본 6초). 값이 숫자가 아니거나 0 이하면 기본값."""
     try:
-        from stock_trader.kis_trader import KISTrader
+        v = float(os.getenv("SURGE_KIS_TIMEOUT_SEC", ""))
+        return v if v > 0 else SURGE_KIS_TIMEOUT_DEFAULT_SEC
+    except (TypeError, ValueError):
+        return SURGE_KIS_TIMEOUT_DEFAULT_SEC
 
-        async def _fetch() -> list:
-            trader = KISTrader()
-            await trader._get_token()
-            if not trader.access_token:
-                raise RuntimeError("KIS 토큰 발급 실패")
-            today = datetime.now(KST).date()
-            start = today - timedelta(days=max(14, limit * 3))
-            return await trader.get_daily_ohlcv(
-                symbol, start.strftime("%Y%m%d"), today.strftime("%Y%m%d"))
 
-        candles = await asyncio.wait_for(_fetch(), timeout=MOMENTUM_GATE_KIS_TIMEOUT_SEC)
-        candles = sorted((c for c in candles if c.get("date") and c.get("close")), key=lambda c: c["date"])
-        candles = candles[-limit:]
-        closes = [float(c["close"]) for c in candles]
-        d = candles[-1]["date"] if candles else None
-        latest = datetime.strptime(str(d), "%Y%m%d").date() if d else None
-        return closes, latest
+def surge_fail_closed_enabled() -> bool:
+    """env SURGE_FAIL_CLOSED(기본 true). 0/false/no/off면 데이터 없음 시 기존 fail-open."""
+    v = os.getenv("SURGE_FAIL_CLOSED")
+    if v is None or not v.strip():
+        return True
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
+class _SurgeTokenError(Exception):
+    pass
+
+
+async def _fetch_kis_bars_for_surge(symbol: str, limit: int, get_kis_token_fn: Optional[Any] = None) -> tuple:
+    """DB 일봉이 부족/stale일 때 KIS 일봉으로 (closes, latest_date, reason) 대체 조회한다.
+    reason: "ok" | "timeout" | "token" | "exception" | "insufficient".
+    - 토큰: get_kis_token_fn(dashboard 공유 토큰, Redis 캐시)이 있으면 그것을 쓴다. 호출마다 KISTrader로
+      신규 발급하면 dashboard에서는 cache.client가 None이라 매번 발급으로 빠져 모의투자 분당 1회 제한에
+      걸린다([AT] fix/surge-block-data-reliability). 없으면 기존처럼 KISTrader._get_token()(테스트·폴백).
+    - 타임아웃 SURGE_KIS_TIMEOUT_SEC(기본 6초), 실패 시 1회 재시도.
+    - 이 함수는 캐시를 쓰지 않는다(오늘 봉이 섞이면 장중 가격이 굳으므로). 종목별 '오늘 이전 완성 종가'
+      캐시는 check_surge_block이 prior_closes() 적용 후에 한다. 예외는 던지지 않는다."""
+    if not config.kis_app_key or not config.kis_app_secret:
+        return [], None, "token"
+    timeout = surge_kis_timeout_sec()
+    last_reason = "exception"
+    for attempt in range(SURGE_KIS_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(0.5)
+        try:
+            from stock_trader.kis_trader import KISTrader
+
+            async def _fetch() -> list:
+                trader = KISTrader()
+                if get_kis_token_fn is not None:
+                    token = await get_kis_token_fn()
+                    if not token:
+                        raise _SurgeTokenError("공유 KIS 토큰 없음")
+                    trader.access_token = token
+                else:
+                    await trader._get_token()
+                    if not trader.access_token:
+                        raise _SurgeTokenError("KIS 토큰 발급 실패")
+                today = datetime.now(KST).date()
+                start = today - timedelta(days=max(14, limit * 3))
+                return await trader.get_daily_ohlcv(
+                    symbol, start.strftime("%Y%m%d"), today.strftime("%Y%m%d"))
+
+            candles = await asyncio.wait_for(_fetch(), timeout=timeout)
+        except asyncio.TimeoutError:
+            last_reason = "timeout"
+            logger.warning(f"surge_block KIS 대체 조회 타임아웃({timeout:g}초, {attempt + 1}/{SURGE_KIS_ATTEMPTS}) [{symbol}]")
+            continue
+        except _SurgeTokenError as e:
+            last_reason = "token"
+            logger.warning(f"surge_block KIS 대체 조회 토큰 실패({attempt + 1}/{SURGE_KIS_ATTEMPTS}) [{symbol}]: {e}")
+            continue
+        except Exception as e:
+            last_reason = "exception"
+            logger.warning(f"surge_block KIS 대체 조회 실패({attempt + 1}/{SURGE_KIS_ATTEMPTS}) [{symbol}]: {e}")
+            continue
+        try:
+            candles = sorted((c for c in candles if c.get("date") and c.get("close")), key=lambda c: c["date"])
+            candles = candles[-limit:]
+            closes = [float(c["close"]) for c in candles]
+            d = candles[-1]["date"] if candles else None
+            latest = datetime.strptime(str(d), "%Y%m%d").date() if d else None
+        except Exception as e:
+            last_reason = "exception"
+            logger.warning(f"surge_block KIS 응답 해석 실패 [{symbol}]: {e}")
+            continue
+        if not closes:
+            last_reason = "insufficient"
+            continue
+        return closes, latest, "ok"
+    return [], None, last_reason
+
+
+def _surge_cache_key(symbol: str, today: date) -> str:
+    # 날짜를 키에 넣어 다음 거래일에는 자동으로 무효화된다(오늘 이전 완성 종가만 담는다).
+    return f"stark:surge_block:prior_closes:{symbol}:{today.isoformat()}"
+
+
+async def _surge_cache_get(redis: Optional[Any], symbol: str, today: date) -> Optional[list]:
+    if redis is None:
+        return None
+    try:
+        cached = await redis.get(_surge_cache_key(symbol, today))
+        if cached:
+            vals = json.loads(cached if isinstance(cached, str) else cached.decode())
+            if isinstance(vals, list) and len(vals) >= 5:
+                return [float(v) for v in vals]
     except Exception as e:
-        logger.warning(f"surge_block KIS 대체 조회 실패(fail-open) [{symbol}]: {e}")
-        return [], None
+        logger.warning(f"surge_block 캐시 조회 실패(무시) [{symbol}]: {e}")
+    return None
+
+
+async def _surge_cache_set(redis: Optional[Any], symbol: str, today: date, base: list) -> None:
+    if redis is None or len(base) < 5:
+        return
+    try:
+        await redis.setex(_surge_cache_key(symbol, today), MOMENTUM_GATE_KIS_CACHE_TTL_SEC, json.dumps(base))
+    except Exception as e:
+        logger.warning(f"surge_block 캐시 저장 실패(무시) [{symbol}]: {e}")
 
 
 async def check_surge_block(symbol: str, price: Any, *, pool: Any,
-                            th5: Optional[float] = None, th1: Optional[float] = None) -> Optional[Dict[str, Any]]:
+                            th5: Optional[float] = None, th1: Optional[float] = None,
+                            redis: Optional[Any] = None, get_kis_token_fn: Optional[Any] = None,
+                            fail_closed: bool = False,
+                            diag_out: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """급등주 진입 차단 판정. 현재가(price)가 5거래일 전 종가 대비 +th5% 이상이거나 직전 거래일 종가 대비
-    +th1% 이상이면 {"blocked": "surge_block", ...}. 일봉이 없거나 부족/조회 실패면 None(fail-open).
-    오늘 날짜 봉(장중 수집분)은 제외하고 '직전까지 완성된 종가'만 기준으로 쓴다."""
+    +th1% 이상이면 {"blocked": "surge_block", ...}. 오늘 날짜 봉(장중 수집분)은 제외하고 '직전까지 완성된
+    종가'만 기준으로 쓴다.
+
+    반환 형식은 기존과 호환된다: 차단 아님/판단 불가(fail-open)는 None, 차단은 dict.
+    - diag_out(dict)을 넘기면 진단이 채워진다(관찰 전용): pct5, pct1, source("db"|"kis"|"none"),
+      reason("ok"|"stale"|"insufficient"|"exception"|"timeout"|"token"), cache(KIS 종가 캐시 적중 여부),
+      db_reason(DB 경로가 못 쓰인 이유, 있을 때만). pct5·pct1 중 하나라도 계산되면 reason="ok".
+    - fail_closed=True이고 pct5·pct1을 둘 다 계산할 수 없으면 {"blocked": "surge_data_unavailable"}를
+      돌려준다. 기본 False(기존 fail-open) — execute()가 env SURGE_FAIL_CLOSED로 정해 넘긴다."""
+    diag: Dict[str, Any] = {"pct5": None, "pct1": None, "source": "none", "reason": "exception", "cache": False}
+    result: Optional[Dict[str, Any]] = None
     try:
         today = datetime.now(KST).date()
         closes, latest = [], None
+        db_reason = None
         try:
             closes, latest = await _fetch_recent_closes(pool, symbol, SURGE_BLOCK_BARS)
             if latest is not None and not _is_recent_trading_bar(latest, today, MOMENTUM_GATE_STALE_TRADING_DAYS):
                 closes = []
+                db_reason = "stale"
         except Exception as e:
             logger.warning(f"surge_block 일봉 조회 실패(DB) [{symbol}]: {e}")
             closes = []
+            db_reason = "exception"
         base = protective_rules.prior_closes(closes, latest, today)
+        source, final_reason = "db", "ok"
         if len(base) < 5:
-            closes, latest = await _fetch_kis_bars_for_surge(symbol, SURGE_BLOCK_BARS)
-            base = protective_rules.prior_closes(closes, latest, today)
+            db_reason = db_reason or "insufficient"
+            diag["db_reason"] = db_reason
+            cached = await _surge_cache_get(redis, symbol, today)
+            if cached is not None:
+                base, source = cached, "kis"
+                diag["cache"] = True
+            else:
+                res = await _fetch_kis_bars_for_surge(symbol, SURGE_BLOCK_BARS, get_kis_token_fn) \
+                    if get_kis_token_fn is not None else await _fetch_kis_bars_for_surge(symbol, SURGE_BLOCK_BARS)
+                # 호환: 2-tuple (closes, latest)을 돌려주는 대체 구현/테스트 더블도 허용한다.
+                closes, latest = res[0], res[1]
+                kis_reason = res[2] if len(res) > 2 else ("ok" if closes else "insufficient")
+                base = protective_rules.prior_closes(closes, latest, today)
+                source = "kis" if base else "none"
+                if base:
+                    await _surge_cache_set(redis, symbol, today, base)
+                else:
+                    final_reason = kis_reason if kis_reason != "ok" else "insufficient"
         pct5, pct1 = protective_rules.surge_pcts(base, price)
-        res = protective_rules.evaluate_surge(pct5, pct1, th5, th1)
-        if res is None and pct5 is None and pct1 is None:
-            logger.info(f"surge_block: 일봉 데이터 없음, 차단 안 함(fail-open) [{symbol}]")
-        return res
+        diag.update(pct5=pct5, pct1=pct1, source=source)
+        if pct5 is None and pct1 is None:
+            diag["reason"] = final_reason if final_reason != "ok" else (db_reason or "insufficient")
+            if source == "db":  # DB 경로인데 계산 불가 = 가격 인자 이상 등
+                diag["reason"] = "exception"
+        else:
+            diag["reason"] = "ok"
+        result = protective_rules.evaluate_surge(pct5, pct1, th5, th1)
+        if result is None and pct5 is None and pct1 is None:
+            logger.info(f"surge_block: 일봉 데이터 없음 [{symbol}] reason={diag['reason']} "
+                        f"({'fail-closed 차단' if fail_closed else '차단 안 함(fail-open)'})")
     except Exception as e:
-        logger.warning(f"surge_block 판정 오류(fail-open) [{symbol}]: {e}")
-        return None
+        logger.warning(f"surge_block 판정 오류 [{symbol}]: {e}")
+        diag["reason"] = "exception"
+        result = None
+
+    unavailable = diag["pct5"] is None and diag["pct1"] is None
+    logger.info(
+        f"surge_block 판정 [{symbol}] pct5={diag['pct5'] if diag['pct5'] is None else round(diag['pct5'], 2)} "
+        f"pct1={diag['pct1'] if diag['pct1'] is None else round(diag['pct1'], 2)} "
+        f"source={diag['source']} reason={diag['reason']} cache={diag['cache']} "
+        f"-> {'surge_block' if result else (SURGE_DATA_UNAVAILABLE if (unavailable and fail_closed) else 'pass')}")
+    if diag_out is not None:
+        diag_out.update(diag)
+    if result is not None:
+        result = dict(result, diag=dict(diag))
+        return result
+    if unavailable and fail_closed:
+        reason = f"{SURGE_DATA_UNAVAILABLE}: 급등 판정용 일봉 데이터를 구하지 못함({diag['reason']}) — 신규 매수 차단"
+        return {"blocked": SURGE_DATA_UNAVAILABLE, "pct5": None, "pct1": None, "reason": reason,
+                "diag": dict(diag), "alert_key": f"{SURGE_DATA_UNAVAILABLE}:{symbol}",
+                "alert_text": (f"🛡 <b>급등 판정 데이터 없음 — 매수 차단</b>\n{symbol} · 사유 {diag['reason']}\n"
+                               f"(같은 종목은 오늘 다시 알리지 않습니다)")}
+    return None
 
 
 # 진입위험 관찰(shadow) 기준 — 차단 없음, 매수는 그대로 진행하고 trade_journal에 플래그만
@@ -1127,6 +1273,24 @@ async def _alert_once_per_day(redis: Any, code: str, send_telegram_fn, text: str
         logger.warning(f"보호 규칙 알림 실패(무시) [{code}]: {e}")
 
 
+def _record_surge_diag(signal: Dict[str, Any], diag: Dict[str, Any]) -> None:
+    """surge_block 판정 진단(pct5/pct1/source/reason)을 signal["shadow_features"]에 덧붙인다(관찰 전용).
+    shadow_features는 stark_decisions.features_json으로 저장된다. 매매 판단에는 쓰지 않는다."""
+    try:
+        feats = signal.get("shadow_features")
+        if not isinstance(feats, dict):
+            feats = {}
+        feats = dict(feats)
+        feats["surge_diag"] = {
+            "pct5": None if diag.get("pct5") is None else round(float(diag["pct5"]), 2),
+            "pct1": None if diag.get("pct1") is None else round(float(diag["pct1"]), 2),
+            "source": diag.get("source"), "reason": diag.get("reason"), "cache": bool(diag.get("cache")),
+        }
+        signal["shadow_features"] = feats
+    except Exception as e:
+        logger.debug(f"surge 진단 기록 실패(무시): {e}")
+
+
 async def _block_by_protective_rule(blocked: Dict[str, Any], *, signal: Dict[str, Any], decision: Dict[str, Any],
                                     pool: Any, redis: Any, send_telegram_fn, log_journal_fn) -> Dict[str, Any]:
     """daily_loss_limit / market_gate / surge_block 차단 공통 처리: stark_decisions + 매매일지 SKIP 기록, 텔레그램 1회/일."""
@@ -1147,8 +1311,10 @@ async def _block_by_protective_rule(blocked: Dict[str, Any], *, signal: Dict[str
     if log_journal_fn:
         await log_journal_fn(bot, symbol, name, action, strategy, reason,
                              "SKIP", reason_text, False, False, price, qty)
-    await _alert_once_per_day(redis, blocked["blocked"], send_telegram_fn,
-                              f"🛡 <b>보호 규칙 발동</b>\n{reason_text}\n(오늘 같은 규칙의 추가 차단은 알리지 않습니다)")
+    await _alert_once_per_day(
+        redis, blocked.get("alert_key") or blocked["blocked"], send_telegram_fn,
+        blocked.get("alert_text") or
+        f"🛡 <b>보호 규칙 발동</b>\n{reason_text}\n(오늘 같은 규칙의 추가 차단은 알리지 않습니다)")
     return {"success": True, "executed": False, "skipped": True, "blocked": blocked["blocked"],
             "reason": reason_text, "jarvis_reply": decision.get("reply", "")}
 
@@ -1169,6 +1335,7 @@ async def execute(
     invalidate_cache_fn: Optional[Any] = None,
     send_channel_fn: Optional[Any] = None,
     get_market_index_fn: Optional[Any] = None,
+    get_kis_token_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """decision_engine이 EXECUTE/EXECUTE_SMALL로 승인한 신호를 실제 KIS 주문으로 집행.
     signal["qty"]는 호출부가 이미 EXECUTE_SMALL 절반 수량 보정을 마친 값이어야 한다
@@ -1267,16 +1434,21 @@ async def execute(
         # (1-0) 보호 규칙 ([AT] feat/protective-rules, PM 승인): 일일 손실 한도 -> 시장 게이트 -> 급등주 차단 순.
         # 조회 실패는 모두 fail-open(차단 안 함) — protective_rules가 보장한다.
         if is_buy and bot == "stock_trader":
+            _surge_diag: Dict[str, Any] = {}
             for _check in (
                 lambda: protective_rules.check_daily_loss_limit(pool, get_positions_fn),
                 lambda: protective_rules.check_market_gate(get_market_index_fn),
-                lambda: check_surge_block(symbol, price, pool=pool),
+                lambda: check_surge_block(
+                    symbol, price, pool=pool, redis=redis, get_kis_token_fn=get_kis_token_fn,
+                    fail_closed=surge_fail_closed_enabled(), diag_out=_surge_diag),
             ):
                 try:
                     _blocked = await _check()
                 except Exception as e:
                     logger.warning(f"보호 규칙 검사 오류(fail-open): {e}")
                     _blocked = None
+                if _surge_diag:
+                    _record_surge_diag(signal, _surge_diag)
                 if _blocked:
                     return await _block_by_protective_rule(
                         _blocked, signal=signal, decision=decision, pool=pool, redis=redis,

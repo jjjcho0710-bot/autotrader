@@ -7851,6 +7851,7 @@ async def _jarvis_signal_impl(request: Request):
                         get_positions_fn=get_stock_positions,
                         invalidate_cache_fn=invalidate_stock_positions_cache,
                         get_market_index_fn=get_market_index,
+                        get_kis_token_fn=get_kis_token,  # [AT] fix/surge-block-data-reliability: 공유 토큰
                     )
             else:
                 # 4. 건너뜀 — 텔레그램 알림 없이 로그·채점 기록만 (완전자동화 후 SKIP은 액션 불필요)

@@ -315,5 +315,255 @@ class TestReadOnlyAndSecrets(unittest.TestCase):
             rp.parse_args(["--start", "2026-12-24", "--end", "2026-11-04"])
 
 
+
+# ───────────── v2: 종목-일 중복 제거, 손절 반영 가상 결과 ─────────────
+
+def ohlc_series(start_day, rows):
+    """rows: [(open, low, close), ...] -> {거래일: {open, low, close}} (start_day부터 거래일 순)."""
+    return {d: {"open": o, "low": lo, "close": c} for d, (o, lo, c) in zip(tdays(start_day, len(rows)), rows)}
+
+
+NEXT = D0 + timedelta(days=1)
+
+
+class TestSimulateStop(unittest.TestCase):
+    def test_not_hit_uses_close5(self):
+        oh = ohlc_series(NEXT, [(100, 99, 101)] * 5)
+        res, why = rp.simulate_stop(oh, D0, 100.0, 2.0, 3.5)
+        self.assertIsNone(why)
+        self.assertEqual((res["hit"], res["ret"]), (False, 3.5))
+
+    def test_hit_gives_minus_pct_and_day(self):
+        oh = ohlc_series(NEXT, [(100, 99, 101), (100, 97.5, 99), (100, 100, 100), (100, 100, 100), (100, 100, 110)])
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 10.0)
+        self.assertEqual((res["hit"], res["hit_day"], res["ret"], res["gap"]), (True, 2, -2.0, False))
+
+    def test_exact_touch_counts_as_hit(self):
+        oh = ohlc_series(NEXT, [(100, 98.0, 101)] + [(100, 100, 100)] * 4)
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 0.0)
+        self.assertTrue(res["hit"])
+
+    def test_gap_down_uses_open(self):
+        oh = ohlc_series(NEXT, [(100, 99, 100), (95, 94, 96)] + [(100, 100, 100)] * 3)
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 1.0)
+        self.assertEqual((res["hit"], res["gap"]), (True, True))
+        self.assertAlmostEqual(res["ret"], -5.0)
+
+    def test_open_missing_assumes_minus_pct(self):
+        oh = ohlc_series(NEXT, [(None, 90, 95)] + [(100, 100, 100)] * 4)
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 1.0)
+        self.assertEqual((res["ret"], res["open_assumed"], res["gap"]), (-2.0, True, False))
+
+    def test_same_day_high_low_is_conservative_stop_first(self):
+        # 그날 종가는 +8%로 올랐어도 저가가 손절가에 닿았으면 손절로 본다(고저 순서 모름)
+        oh = ohlc_series(NEXT, [(100, 97, 108)] + [(100, 100, 110)] * 4)
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 10.0)
+        self.assertEqual((res["hit"], res["ret"]), (True, -2.0))
+
+    def test_exclusions(self):
+        self.assertEqual(rp.simulate_stop({}, D0, None, 2.0, 1.0), (None, "no_entry_price"))
+        self.assertEqual(rp.simulate_stop({}, D0, 100.0, 2.0, None), (None, "low_missing"))
+        oh = ohlc_series(NEXT, [(100, 99, 100)] * 5)
+        self.assertEqual(rp.simulate_stop(oh, D0, 100.0, 2.0, None), (None, "close5_missing"))
+
+    def test_decision_day_bar_is_not_used(self):
+        oh = ohlc_series(NEXT, [(100, 99, 100)] * 5)
+        oh[D0] = {"open": 100, "low": 50, "close": 100}   # 결정 당일 저가는 무시
+        res, _ = rp.simulate_stop(oh, D0, 100.0, 2.0, 0.0)
+        self.assertFalse(res["hit"])
+
+
+def _mk_world(specs):
+    """specs: [(symbol, strategy, entry, rows5, pct5, blocked)] -> (decisions, bars, ohlc)"""
+    base = rp.shift_trading_day(D0, -5)
+    decisions, bars, ohlc = [], {}, {}
+    for i, (sym, strat, entry, rows, p5, blocked) in enumerate(specs, 1):
+        feats = {"snapshot_v": 1, "pct5": p5}
+        if blocked:
+            feats["protection"] = {"blocked": "surge_block"}
+        decisions.append(dec(i, sym, price=float(entry), strategy=strat, feats=feats))
+        series = ohlc_series(NEXT, rows)
+        bars[sym] = {**bars_for(base, [entry] * 6), **{d: v["close"] for d, v in series.items()}}
+        ohlc[sym] = series
+    return decisions, bars, ohlc
+
+
+class TestDedupe(unittest.TestCase):
+    def _recs(self):
+        bars = {"AAA": bars_for(rp.shift_trading_day(D0, -5), [100] * 6), "BBB": bars_for(rp.shift_trading_day(D0, -5), [100] * 6)}
+        ds = [dec(1, "AAA", hh=9, price=100.0), dec(2, "AAA", hh=10, price=100.0), dec(3, "AAA", hh=11, price=100.0),
+              dec(4, "BBB", hh=10, price=100.0), dec(5, "BBB", hh=11, price=100.0),
+              dec(6, "AAA", d=NEXT, hh=9, price=100.0)]
+        trades = [trade(10, "AAA", "BUY", 100, 5, at(D0, 10, 2)),          # 두 번째 결정(10시)에 체결
+                  trade(11, "AAA", "SELL", 90, 5, at(NEXT, 10), pnl=-50, strategy="MA크로스_손절")]
+        return rp.build_records(ds, [], trades, bars, {})
+
+    def test_fill_first_then_earliest(self):
+        reps, info = rp.dedupe_representative(self._recs())
+        ids = sorted(r["id"] for r in reps)
+        self.assertEqual(ids, [2, 4, 6])        # AAA/D0=체결된 2번, BBB=가장 이른 4번, AAA/D1=6번
+        self.assertEqual((info["before"], info["after"], info["excluded"], info["symbol_days"]), (6, 3, 3, 3))
+        self.assertEqual(info["excluded_with_fills"], 0)
+
+    def test_marks_non_representatives(self):
+        recs = self._recs()
+        rp.dedupe_representative(recs)
+        self.assertEqual({r["id"]: r["dedupe_rep"] for r in recs},
+                         {1: False, 2: True, 3: False, 4: True, 5: False, 6: True})
+
+    def test_report_off_by_default_and_on_with_flag(self):
+        base = rp.shift_trading_day(D0, -5)
+        bars = {"AAA": bars_for(base, [100] * 6)}
+        ds = [dec(1, "AAA", hh=9, price=100.0), dec(2, "AAA", hh=10, price=100.0)]
+        off = rp.build_report(ds, [], [], bars, {}, {"start": D0, "end": D0})
+        on = rp.build_report(ds, [], [], bars, {}, {"start": D0, "end": D0, "dedupe_symbol_day": True})
+        self.assertEqual(off["totals"]["n"], 2)
+        self.assertNotIn("dedupe", off)
+        self.assertEqual(on["totals"]["n"], 1)
+        self.assertEqual(on["dedupe"]["excluded"], 1)
+        self.assertEqual(len(on["records"]), 2)           # 레코드는 전체를 보존, 표만 대표 기준
+        md = rp.render_markdown(on)
+        self.assertIn("종목-일 중복 제거: 켬", md)
+        self.assertIn("체결된 결정 우선", md)
+        self.assertNotIn("종목-일 중복 제거", rp.render_markdown(off))
+
+    def test_fill_on_excluded_decision_is_reported(self):
+        base = rp.shift_trading_day(D0, -5)
+        bars = {"AAA": bars_for(base, [100] * 6)}
+        ds = [dec(1, "AAA", hh=9, price=100.0), dec(2, "AAA", hh=9, price=100.0)]
+        ds[1]["decided_at"] = at(D0, 9, 5)
+        trades = [trade(10, "AAA", "BUY", 100, 5, at(D0, 9, 1)), trade(11, "AAA", "BUY", 100, 5, at(D0, 9, 6))]
+        recs = rp.build_records(ds, [], trades, bars, {})
+        reps, info = rp.dedupe_representative(recs)
+        self.assertEqual([r["id"] for r in reps], [1])     # 둘 다 체결 -> 가장 이른 체결 결정
+        self.assertEqual(info["excluded_with_fills"], 1)
+
+
+class TestStopSection(unittest.TestCase):
+    def _report(self, specs, **params):
+        ds, bars, ohlc = _mk_world(specs)
+        p = {"start": D0, "end": D0, "stop_sim": 2.0}
+        p.update(params)
+        return rp.build_report(ds, [], [], bars, {}, p, ohlc_by_symbol=ohlc), ds
+
+    def _specs_flat(self, n, blocked, strat="MA크로스", hit=True, p5=12.0, prefix="B"):
+        out = []
+        for i in range(n):
+            rows = [(100, 97, 99)] + [(100, 100, 101)] * 4 if hit else [(100, 99.5, 101)] * 5
+            out.append((f"{prefix}{i:02d}", strat, 100, rows, p5, blocked))
+        return out
+
+    def test_insufficient_sample_label(self):
+        rep, _ = self._report(self._specs_flat(3, True))
+        row = rep["stop_sim"]["rows"][0]
+        self.assertTrue(row["blocked"]["insufficient"])
+        md = rp.render_markdown(rep)
+        self.assertIn("표본부족", md)
+        self.assertIn("3/3", md)                       # n은 표기
+
+    def test_sufficient_sample_values_and_avoided_effect(self):
+        specs = self._specs_flat(10, True) + self._specs_flat(10, False, hit=False, p5=1.0, prefix="P")
+        rep, _ = self._report(specs)
+        row = rep["stop_sim"]["rows"][0]
+        self.assertFalse(row["blocked"]["insufficient"])
+        self.assertAlmostEqual(row["blocked"]["stop_avg"], -2.0)     # 전부 손절
+        self.assertAlmostEqual(row["blocked"]["hit_rate"], 1.0)
+        self.assertAlmostEqual(row["blocked"]["close5_avg"], 1.0)    # 손절 없이 종가는 +1%
+        self.assertAlmostEqual(row["passed"]["stop_avg"], 1.0)
+        self.assertAlmostEqual(row["passed"]["hit_rate"], 0.0)
+        self.assertAlmostEqual(row["avoided_pp"], 2.0)
+        md = rp.render_markdown(rep)
+        self.assertIn("## 손절 반영 가상 결과 (-2%)", md)
+        self.assertIn("+2.00", md)
+        self.assertIn("100%", md)
+
+    def test_rsi_strategy_gets_own_row_even_when_small(self):
+        specs = self._specs_flat(10, True) + self._specs_flat(2, True, strat="RSI반등", prefix="R")
+        rep, _ = self._report(specs)
+        groups = {r["group"]: r for r in rep["stop_sim"]["rows"]}
+        self.assertIn("전략 RSI반등", groups)
+        self.assertEqual(groups["전략 RSI반등"]["blocked"]["n"], 2)
+        self.assertTrue(groups["전략 RSI반등"]["blocked"]["insufficient"])
+        self.assertEqual(groups["전체(RSI반등 제외)"]["blocked"]["n"], 10)
+        self.assertIn("전략 RSI반등", rp.render_markdown(rep))
+
+    def test_rsi_row_present_without_rsi_samples(self):
+        rep, _ = self._report(self._specs_flat(10, True))
+        groups = {r["group"]: r for r in rep["stop_sim"]["rows"]}
+        self.assertEqual(groups["전략 RSI반등"]["blocked"]["n"], 0)       # 숨기지 않고 n=0 표기
+
+    def test_pct5_bucket_rows(self):
+        specs = self._specs_flat(10, True, p5=12.0) + self._specs_flat(10, False, hit=False, p5=-1.0, prefix="P")
+        rep, _ = self._report(specs)
+        names = [r["group"] for r in rep["stop_sim"]["rows"]]
+        self.assertIn("pct5 >=10", names)
+        self.assertIn("pct5 <0", names)
+
+    def test_gap_and_exclusions_reported(self):
+        rows_gap = [(100, 99, 100), (90, 89, 95)] + [(100, 100, 100)] * 3
+        specs = [("GAP", "MA크로스", 100, rows_gap, 12.0, True),
+                 ("NOLOW", "MA크로스", 100, [(100, None, 100)] * 5, 12.0, True)]
+        rep, _ = self._report(specs)
+        st = rep["stop_sim"]
+        self.assertEqual(st["rows"][0]["blocked"]["gap_n"], 1)
+        self.assertEqual(st["exclusions"], {"low_missing": 1})
+        self.assertIn("low_missing 1건", rp.render_markdown(rep))
+
+    def test_off_by_default_no_section_and_no_stop_fields(self):
+        ds, bars, ohlc = _mk_world(self._specs_flat(2, True))
+        rep = rp.build_report(ds, [], [], bars, {}, {"start": D0, "end": D0}, ohlc_by_symbol=ohlc)
+        self.assertNotIn("stop_sim", rep)
+        self.assertNotIn("stop_ret", rep["records"][0])
+        self.assertNotIn("손절 반영", rp.render_markdown(rep))
+
+    def test_stop_assumptions_listed_only_when_on(self):
+        on, _ = self._report(self._specs_flat(1, True))
+        self.assertTrue(any("손절 우선(보수적)" in a for a in on["assumptions"]))
+        self.assertTrue(any("시가가정" in a or "시가 컬럼" in a for a in on["assumptions"]))
+        off = rp.build_report([], [], [], {}, {}, {"start": D0, "end": D0})
+        self.assertFalse(any("--stop-sim" in a for a in off["assumptions"]))
+
+    def test_dedupe_applies_to_stop_section(self):
+        specs = self._specs_flat(10, True)
+        ds, bars, ohlc = _mk_world(specs)
+        ds += [dict(d, id=100 + d["id"], decided_at=d["decided_at"] + timedelta(minutes=30)) for d in ds]  # 같은 종목-일 중복
+        rep = rp.build_report(ds, [], [], bars, {}, {"start": D0, "end": D0, "stop_sim": 2.0, "dedupe_symbol_day": True},
+                              ohlc_by_symbol=ohlc)
+        self.assertEqual(rep["stop_sim"]["rows"][0]["blocked"]["n"], 10)
+        self.assertEqual(rep["dedupe"]["excluded"], 10)
+
+
+class TestRegressionDefaultOutput(unittest.TestCase):
+    def test_default_markdown_has_no_v2_sections_and_same_core_sections(self):
+        c = TestAggregationAndReport()
+        decisions, trades, bars = c._recs()
+        rep = rp.build_report(decisions, [], trades, bars, {(D0, "0001"): 0.3}, {"start": D0, "end": D0})
+        md = rp.render_markdown(rep)
+        self.assertNotIn("종목-일 중복 제거", md)
+        self.assertNotIn("손절 반영", md)
+        for needle in ("### 전략별", "### 가격대별", "## surge_block 차단 결정의 가상 결과", "## 제외 사유(건수)"):
+            self.assertIn(needle, md)
+        self.assertEqual(rep["totals"]["n"], 4)
+        self.assertEqual(rep["assumptions"], rp.ASSUMPTIONS)
+
+    def test_new_sql_still_select_only_and_daily_only(self):
+        for q in rp.ALL_SQL:
+            self.assertTrue(q.strip().upper().startswith("SELECT"))
+        self.assertIn("stock_daily_ohlcv", rp.SQL_BARS)
+        self.assertIn("low", rp.SQL_BARS)
+        self.assertNotIn("FROM stock_ohlcv", " ".join(rp.ALL_SQL))
+
+    def test_args_v2(self):
+        a = rp.parse_args(["--dedupe-symbol-day", "--stop-sim", "2.0"])
+        self.assertTrue(a.dedupe_symbol_day)
+        self.assertEqual(a.stop_sim, 2.0)
+        d = rp.parse_args([])
+        self.assertFalse(d.dedupe_symbol_day)
+        self.assertIsNone(d.stop_sim)
+        for bad in ("0", "-1", "100"):
+            with self.assertRaises(SystemExit):
+                rp.parse_args(["--stop-sim", bad])
+
+
 if __name__ == "__main__":
     unittest.main()

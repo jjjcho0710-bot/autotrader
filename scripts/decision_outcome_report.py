@@ -20,7 +20,10 @@ stark_decisions의 매수 결정(EXECUTE/EXECUTE_SMALL, 옵션으로 SKIP)마다
   python scripts/decision_outcome_report.py --dedupe-symbol-day --stop-sim 2.0   # 종목-일 중복 제거 + 손절(-2%) 반영 가상 결과
 
 계산 가정(출력에도 명시된다)
-  - 진입가: 체결 평균가(trade_history BUY, 결정 후 --fill-window-min 분 이내) > 스냅샷 price > stark_decisions.price
+  - 체결 매칭(우선순위): (a) 결정 행 features_json.fill(체결 확정 시 서비스가 병합) → (b) trade_journal EXECUTE_UNCERTAIN_FILLED_LATE
+    행과 시각이 맞는 trade_history BUY를 같은 종목·같은 날의 직전 EXECUTE/EXECUTE_SMALL 결정에(장 마감까지) → (c) 결정 후
+    --fill-window-min 분(기본 10) 이내. 지연 체결은 표의 'late' 열에 따로 센다.
+  - 진입가: 체결 평균가(trade_history BUY, 위 매칭) > 스냅샷 price > stark_decisions.price
     > (옵션) 결정일 종가. 체결되지 않은 결정도 같은 기준가로 사후 수익률은 계산하고 '체결' 열로 구분한다.
   - N거래일 수익률: 결정일(KST) 이후 N번째 거래일(common.market_calendar) 일봉 종가 / 진입가 - 1.
     그날 일봉이 DB에 없으면 null. 5거래일 MFE/MAE는 1~5일 종가 5개가 모두 있을 때만 계산(최고/최저 종가 수익률).
@@ -57,9 +60,10 @@ KOSPI_CODE = "0001"
 STOP_MIN_N = 10          # 손절 반영 표에서 이 미만이면 '표본부족'
 RSI_STRATEGY = "RSI반등"
 
-DEDUPE_ASSUMPTION = ("--dedupe-symbol-day: 모든 구간별 표를 종목-일(종목+결정일, 대상 봇은 stock_trader뿐) 단위 대표 결정 1건만 센다. "
+DEDUPE_ASSUMPTION = ("--dedupe-symbol-day: 사후 수익률(1/3/5일, MFE/MAE)과 '건수'는 종목-일(종목+결정일, 대상 봇은 stock_trader뿐) 단위 대표 결정 1건만 센다. "
                      "대표 선택 규칙: 그날 체결된 결정이 있으면 그중 가장 이른 결정, 체결이 없으면 가장 이른 결정. "
-                     "체결 매칭·손익은 기존 로직 그대로이며 대표가 아닌 결정에 매칭된 체결은 집계에서 빠진다(건수를 표시).")
+                     "체결·청산·승률·손익·손절 집계는 대표가 아니어도 그 종목-일 안의 모든 체결 결정을 포함한다(대표 결정이 속한 구간에 합산) — "
+                     "그래서 체결 건수가 '건수'보다 클 수 있고, 손익합은 dedupe를 켜지 않았을 때와 같다.")
 STOP_ASSUMPTIONS = [
     "--stop-sim: 진입가 대비 -PCT% 손절이 있다고 가정한 가상 결과. 결정 후 1~5거래일의 일봉 저가(stock_daily_ohlcv.low)만 사용(분봉 미사용). 결정 당일 봉은 진입 전 구간이 섞여 있어 쓰지 않는다.",
     "손절 도달: 저가 <= 진입가*(1-PCT/100). 같은 날 고저 순서를 알 수 없으므로 손절 우선(보수적)으로 본다 — 그날 종가가 올랐어도 저가가 닿았으면 손절.",
@@ -70,6 +74,7 @@ STOP_ASSUMPTIONS = [
 
 ASSUMPTIONS = [
     "가격 기준은 stock_daily_ohlcv 종가만 사용(분봉 stock_ohlcv 미사용).",
+    "체결 매칭 우선순위: (a) features_json.fill > (b) trade_journal EXECUTE_UNCERTAIN_FILLED_LATE와 시각이 맞는 BUY를 같은 종목·같은 날 직전 EXECUTE 결정에(마감까지) > (c) 결정 후 --fill-window-min 분(기본 10) 창. 지연 체결(late) 건수는 표에 별도 열로 표시.",
     "진입가: 체결 평균가 > 스냅샷 price > stark_decisions.price > (옵션 --fallback-day-close) 결정일 종가. 체결 안 된 결정도 사후 수익률은 같은 기준가로 계산하고 '체결' 열로 구분.",
     "N일 수익률: 결정일(KST) 이후 N번째 거래일 종가/진입가-1. 해당 일봉이 없으면 제외. MFE/MAE는 1~5일 종가 5개가 모두 있을 때만.",
     "실현손익: SELL을 LIFO로 BUY 로트에 소비시키고 SELL.pnl(KIS 평단 기준)을 소비 수량 비례로 배분. 피라미딩 구간은 평단 기준 SELL 손익의 수량 비례 몫이며 로트별 진입가 손익이 아니다.",
@@ -208,25 +213,87 @@ def dedupe_representative(recs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, An
     reps.sort(key=lambda r: r["decided_at"])
     return reps, {"before": len(recs), "after": len(reps), "excluded": excluded,
                   "excluded_with_fills": excluded_filled, "symbol_days": len(groups),
-                  "rule": "체결된 결정 우선(가장 이른 체결 결정), 없으면 가장 이른 결정"}
+                  "rule": "체결된 결정 우선(가장 이른 체결 결정), 없으면 가장 이른 결정 — 수익률·건수용. 체결/손익 집계는 그룹 내 모든 체결 결정 포함"}
 
 
-def match_fills(decisions: List[Dict[str, Any]], trades: List[Dict[str, Any]],
-                window_min: int = 10) -> Dict[Any, List[Dict[str, Any]]]:
-    """BUY 체결 trade를 '그 시각 이전 window_min분 안의 가장 최근 EXECUTE 결정'에 배정한다(지연체결 포함)."""
+LATE_JOURNAL_DECISION = "EXECUTE_UNCERTAIN_FILLED_LATE"
+JOURNAL_TRADE_TOL_SEC = 300      # journal 행은 trade_history INSERT 직후에 쓰이므로 두 시각은 가깝다
+FILL_UPPER_TOL_SEC = 300         # features_json.fill.filled_at_kst는 확정 시각 — 거래 ts가 이보다 조금 늦을 수 있다
+
+
+def _fill_info(d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """결정 행 features_json.fill(executed=true)을 읽는다. 없으면 None."""
+    f = parse_features(d.get("features_json")).get("fill")
+    if not isinstance(f, dict) or not f.get("executed"):
+        return None
+    upper = None
+    try:
+        if f.get("filled_at_kst"):
+            upper = datetime.fromisoformat(str(f["filled_at_kst"]))
+            if upper.tzinfo is None:
+                upper = upper.replace(tzinfo=KST)
+    except ValueError:
+        upper = None
+    if upper is None and _f(f.get("delay_sec")) is not None:
+        upper = d["decided_at"] + timedelta(seconds=float(f["delay_sec"]))
+    return {"late": bool(f.get("late")), "upper": upper, "qty": _f(f.get("filled_qty"))}
+
+
+def match_fills_ex(decisions: List[Dict[str, Any]], trades: List[Dict[str, Any]], window_min: int = 10,
+                   journal_late: Optional[List[Dict[str, Any]]] = None):
+    """BUY 체결 trade를 결정에 배정한다. 반환: ({결정 id: [trade]}, {결정 id: {"via": set, "late": bool}}).
+    우선순위 (a) features_json.fill이 있는 결정(결정 시각 ~ 확정 시각+5분) > (b) trade_journal 지연체결 행과 시각이 맞는 BUY를
+    같은 종목·같은 KST 날의 직전 EXECUTE 결정에(마감까지) > (c) 직전 window_min분 안의 가장 최근 EXECUTE 결정(기존 동작)."""
     by_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for d in decisions:
         if d["decision"] in EXEC_DECISIONS:
             by_sym[d["symbol"]].append(d)
+    jl_by_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for j in journal_late or []:
+        jl_by_sym[j["symbol"]].append(j)
     win = timedelta(minutes=window_min)
+    tol = timedelta(seconds=FILL_UPPER_TOL_SEC)
+    jtol = timedelta(seconds=JOURNAL_TRADE_TOL_SEC)
     out: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
+    meta: Dict[Any, Dict[str, Any]] = {}
+
+    def _put(did, t, via, late):
+        out[did].append(t)
+        m = meta.setdefault(did, {"via": set(), "late": False})
+        m["via"].add(via)
+        m["late"] = m["late"] or late
+
     for t in trades:
         if str(t.get("side")).upper() != "BUY":
             continue
-        cands = [d for d in by_sym.get(t["symbol"], []) if d["decided_at"] <= t["ts"] <= d["decided_at"] + win]
-        if cands:
-            out[max(cands, key=lambda d: d["decided_at"])["id"]].append(t)
-    return out
+        cands = by_sym.get(t["symbol"], [])
+        # (a) 결정 행에 연결된 체결 결과
+        a = []
+        for d in cands:
+            fi = _fill_info(d)
+            if fi and d["decided_at"] <= t["ts"] and (fi["upper"] is None or t["ts"] <= fi["upper"] + tol):
+                a.append((d, fi))
+        if a:
+            d, fi = max(a, key=lambda x: x[0]["decided_at"])
+            _put(d["id"], t, "fill_json", fi["late"])
+            continue
+        # (b) 지연체결 매매일지 행과 같은 시각의 BUY -> 같은 날 직전 결정
+        if any(abs((j["ts"] - t["ts"]).total_seconds()) <= jtol.total_seconds() for j in jl_by_sym.get(t["symbol"], [])):
+            same_day = [d for d in cands if d["decided_at"] <= t["ts"] and kst_date(d["decided_at"]) == kst_date(t["ts"])]
+            if same_day:
+                _put(max(same_day, key=lambda d: d["decided_at"])["id"], t, "journal_late", True)
+                continue
+        # (c) 기본 창
+        c = [d for d in cands if d["decided_at"] <= t["ts"] <= d["decided_at"] + win]
+        if c:
+            _put(max(c, key=lambda d: d["decided_at"])["id"], t, "window", False)
+    return out, meta
+
+
+def match_fills(decisions: List[Dict[str, Any]], trades: List[Dict[str, Any]],
+                window_min: int = 10, journal_late: Optional[List[Dict[str, Any]]] = None) -> Dict[Any, List[Dict[str, Any]]]:
+    """match_fills_ex의 체결 매칭 결과만(호환용)."""
+    return match_fills_ex(decisions, trades, window_min, journal_late)[0]
 
 
 def match_realized(trades: List[Dict[str, Any]]) -> Dict[Any, Dict[str, Any]]:
@@ -291,8 +358,9 @@ def _surge_guard_price(d: Dict[str, Any], guard_rows: List[Dict[str, Any]]) -> T
 def build_records(decisions, guard_rows, trades, bars_by_symbol, index_by_date,
                   window_min: int = 10, fallback_day_close: bool = False,
                   ohlc_by_symbol: Optional[Dict[str, Dict[date, Dict[str, Any]]]] = None,
-                  stop_sim: Optional[float] = None) -> List[Dict[str, Any]]:
-    fills_by_dec = match_fills(decisions, trades, window_min)
+                  stop_sim: Optional[float] = None,
+                  journal_late: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    fills_by_dec, fill_meta = match_fills_ex(decisions, trades, window_min, journal_late)
     realized = match_realized(trades)
     recs: List[Dict[str, Any]] = []
     for d in decisions:
@@ -384,6 +452,8 @@ def build_records(decisions, guard_rows, trades, bars_by_symbol, index_by_date,
         rec = {
             "id": d["id"], "symbol": d["symbol"], "decision": d["decision"], "decided_at": d["decided_at"].isoformat(),
             "date": day.isoformat(), "strategy": strategy, "filled": bool(fills), "filled_qty": fq or None,
+            "late": bool(fills) and fill_meta.get(d["id"], {}).get("late", False),
+            "fill_via": sorted(fill_meta.get(d["id"], {}).get("via", [])),
             "entry_price": entry, "entry_source": entry_src or "none", "ref_price": ref,
             "price_band": band, "pct5": None if p5 is None else round(p5, 2), "pct5_bucket": pct5_bucket(p5),
             "market_kospi": mk, "market_bucket": market_bucket(mk), "surge_blocked": surge_blocked,
@@ -407,12 +477,14 @@ def _avg(vals: List[float]) -> Optional[float]:
     return sum(vals) / len(vals) if vals else None
 
 
-def aggregate(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
-    filled = [r for r in recs if r["filled"]]
+def aggregate(recs: List[Dict[str, Any]], fill_recs: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """recs = 수익률·건수 기준(--dedupe-symbol-day면 대표 결정만), fill_recs = 체결/손익 집계 기준(없으면 recs와 같음).
+    dedupe를 켜도 체결·손익은 그룹 안 모든 체결 결정을 포함하도록 fill_recs를 따로 받는다."""
+    filled = [r for r in (recs if fill_recs is None else fill_recs) if r["filled"]]
     closed = [r for r in filled if r["pnl_status"] == "closed" and r["pnl"] is not None]
     wins = [r for r in closed if r["pnl"] > 0]
     out: Dict[str, Any] = {
-        "n": len(recs), "filled": len(filled), "closed": len(closed),
+        "n": len(recs), "filled": len(filled), "late": sum(1 for r in filled if r.get("late")), "closed": len(closed),
         "win_rate": (len(wins) / len(closed)) if closed else None,
         "avg_pnl": _avg([r["pnl"] for r in closed]),
         "sum_pnl": sum(r["pnl"] for r in closed) if closed else None,
@@ -424,7 +496,16 @@ def aggregate(recs: List[Dict[str, Any]]) -> Dict[str, Any]:
     return out
 
 
-def group_table(recs: List[Dict[str, Any]], key: str, order: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+def fills_by_representative(reps: List[Dict[str, Any]], all_recs: List[Dict[str, Any]]) -> Dict[Any, List[Dict[str, Any]]]:
+    """--dedupe-symbol-day: 대표 결정 id -> 같은 종목-일의 모든 결정(대표 포함). 체결·손익을 대표가 속한 구간에 합산하는 데 쓴다."""
+    by_day: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for r in all_recs:
+        by_day[(r["symbol"], r["date"])].append(r)
+    return {r["id"]: by_day[(r["symbol"], r["date"])] for r in reps}
+
+
+def group_table(recs: List[Dict[str, Any]], key: str, order: Optional[List[str]] = None,
+                fills_by_rep: Optional[Dict[Any, List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in recs:
         groups[r.get(key) if r.get(key) is not None else UNKNOWN].append(r)
@@ -432,7 +513,10 @@ def group_table(recs: List[Dict[str, Any]], key: str, order: Optional[List[str]]
                                        key=lambda k: -len(groups[k]))
     if UNKNOWN in groups:
         keys.append(UNKNOWN)
-    return [dict(key=k, **aggregate(groups[k])) for k in keys if k in groups]
+
+    def _fill_recs(g):
+        return None if fills_by_rep is None else [x for r in g for x in fills_by_rep.get(r["id"], [r])]
+    return [dict(key=k, **aggregate(groups[k], _fill_recs(groups[k]))) for k in keys if k in groups]
 
 
 def dedupe_symbol_day(recs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -524,26 +608,28 @@ def build_stop_section(blocked: List[Dict[str, Any]], passed: List[Dict[str, Any
 
 
 def build_report(decisions, guard_rows, trades, bars_by_symbol, index_by_date, params: Dict[str, Any],
-                 ohlc_by_symbol: Optional[Dict[str, Dict[date, Dict[str, Any]]]] = None) -> Dict[str, Any]:
+                 ohlc_by_symbol: Optional[Dict[str, Dict[date, Dict[str, Any]]]] = None,
+                 journal_late: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     exec_decisions = [d for d in decisions if d["decision"] in EXEC_DECISIONS]
     skip_decisions = [d for d in decisions if d["decision"] == "SKIP"]
     wf, fb = params.get("fill_window_min", 10), params.get("fallback_day_close", False)
     stop_pct = params.get("stop_sim")
     recs_all = build_records(exec_decisions, guard_rows, trades, bars_by_symbol, index_by_date, wf, fb,
-                             ohlc_by_symbol=ohlc_by_symbol, stop_sim=stop_pct)
-    recs, dedupe_info = recs_all, None
+                             ohlc_by_symbol=ohlc_by_symbol, stop_sim=stop_pct, journal_late=journal_late)
+    recs, dedupe_info, fbr = recs_all, None, None
     if params.get("dedupe_symbol_day"):
         recs, dedupe_info = dedupe_representative(recs_all)
+        fbr = fills_by_representative(recs, recs_all)
     extra = ([DEDUPE_ASSUMPTION] if dedupe_info else []) + (STOP_ASSUMPTIONS if stop_pct else [])
     report: Dict[str, Any] = {
         "params": {k: (v.isoformat() if isinstance(v, date) else v) for k, v in params.items()},
         "assumptions": ASSUMPTIONS + extra,
-        "totals": aggregate(recs),
+        "totals": aggregate(recs, recs_all if fbr is not None else None),
         "tables": {
-            "strategy": group_table(recs, "strategy"),
-            "price_band": group_table(recs, "price_band", BAND_ORDER),
-            "pct5": group_table(recs, "pct5_bucket", PCT5_ORDER),
-            "market": group_table(recs, "market_bucket", MKT_ORDER),
+            "strategy": group_table(recs, "strategy", fills_by_rep=fbr),
+            "price_band": group_table(recs, "price_band", BAND_ORDER, fills_by_rep=fbr),
+            "pct5": group_table(recs, "pct5_bucket", PCT5_ORDER, fills_by_rep=fbr),
+            "market": group_table(recs, "market_bucket", MKT_ORDER, fills_by_rep=fbr),
         },
         "exclusions": exclusion_summary(recs),
         "sources": source_summary(recs),
@@ -604,8 +690,8 @@ def _md(headers: List[str], rows: List[List[str]]) -> str:
 
 
 def _main_table(title: str, rows: List[Dict[str, Any]], first: str) -> str:
-    hdr = [first, "건수", "체결", "청산", "승률", "평균손익", "손익합", "손절", "1일", "3일", "5일", "MFE5", "MAE5"]
-    body = [[str(r["key"]), str(r["n"]), str(r["filled"]), str(r["closed"]),
+    hdr = [first, "건수", "체결", "late", "청산", "승률", "평균손익", "손익합", "손절", "1일", "3일", "5일", "MFE5", "MAE5"]
+    body = [[str(r["key"]), str(r["n"]), str(r["filled"]), str(r.get("late", 0)), str(r["closed"]),
              "-" if r["win_rate"] is None else f"{r['win_rate'] * 100:.0f}%", _money(r["avg_pnl"]), _money(r["sum_pnl"]),
              str(r["stop_loss"]), _ra(r["r1"]), _ra(r["r3"]), _ra(r["r5"]), _ra(r["mfe5"]), _ra(r["mae5"])] for r in rows]
     return f"### {title}\n\n" + _md(hdr, body)
@@ -642,14 +728,16 @@ def _stop_table(st: Dict[str, Any]) -> str:
 
 def render_markdown(rep: Dict[str, Any]) -> str:
     p, t = rep["params"], rep["totals"]
+    late_txt = f" 중 지연 체결(late) {t['late']}" if t.get("late") else ""
     parts = [f"# 자비스 결정 사후 결과 리포트 ({p['start']} ~ {p['end']})", "",
-             f"- 대상: EXECUTE/EXECUTE_SMALL 매수 결정 {t['n']}건 (체결 {t['filled']}, 청산·pnl 확인 {t['closed']}, 손절 {t['stop_loss']})"
+             f"- 대상: EXECUTE/EXECUTE_SMALL 매수 결정 {t['n']}건 (체결 {t['filled']}{late_txt}, 청산·pnl 확인 {t['closed']}, 손절 {t['stop_loss']})"
              + (", SKIP 대조군 포함" if p.get("include_skip") else ""),
-             f"- 지연체결 매칭 창: {p.get('fill_window_min', 10)}분, 결정일 종가 대체: {'켬' if p.get('fallback_day_close') else '끔'}"]
+             f"- 체결 매칭: features_json.fill > 지연체결 매매일지(같은 날 직전 결정) > 기본 창 {p.get('fill_window_min', 10)}분"
+             f"{'(지정값)' if p.get('fill_window_explicit') else ''}, 결정일 종가 대체: {'켬' if p.get('fallback_day_close') else '끔'}"]
     if "dedupe" in rep:
         dd = rep["dedupe"]
         parts.append(f"- 종목-일 중복 제거: 켬 — {dd['symbol_days']}개 종목-일, 결정 {dd['before']}건 중 대표 {dd['after']}건만 집계, "
-                     f"중복 제외 {dd['excluded']}건(그중 체결 있던 결정 {dd['excluded_with_fills']}건은 손익 집계에서 빠짐). 대표 규칙: {dd['rule']}")
+                     f"중복 제외 {dd['excluded']}건(그중 체결 있던 결정 {dd['excluded_with_fills']}건 — 체결·손익 집계에는 포함, 수익률 표에서만 제외). 대표 규칙: {dd['rule']}")
     parts += ["", "## 가정", ""] + [f"- {a}" for a in rep["assumptions"]] + [""]
     parts += ["## 구간별 기대값", "", _main_table("전체", [dict(key="전체", **t)], "구분"), "",
               _main_table("전략별", rep["tables"]["strategy"], "전략"), "",
@@ -713,7 +801,11 @@ SQL_BARS = """
 SQL_INDEX = """
     SELECT date AS d, index_code, change_rate FROM market_index_daily WHERE date >= $1 AND date <= $2
 """
-ALL_SQL = [SQL_DECISIONS, SQL_GUARD_SURGE, SQL_TRADES, SQL_BARS, SQL_INDEX]
+SQL_JOURNAL_LATE = """
+    SELECT symbol, ts, qty, price FROM trade_journal
+    WHERE jarvis_decision = 'EXECUTE_UNCERTAIN_FILLED_LATE' AND action = 'buy' AND ts >= $1 AND ts < $2
+"""
+ALL_SQL = [SQL_DECISIONS, SQL_GUARD_SURGE, SQL_TRADES, SQL_BARS, SQL_INDEX, SQL_JOURNAL_LATE]
 
 
 def _scrub(msg: str, dsn: str) -> str:
@@ -745,13 +837,20 @@ async def fetch_data(dsn: str, start: date, end: date, include_skip: bool) -> Di
             ohlc[r["symbol"]][d] = {"open": _f(r["open"]), "low": _f(r["low"]), "close": float(r["close"])}
         index: Dict[Tuple[date, str], float] = {}
         warn = None
+        journal_late: List[Dict[str, Any]] = []
+        try:
+            journal_late = [dict(r) for r in await conn.fetch(SQL_JOURNAL_LATE, t0, t1 + timedelta(days=1))]
+        except Exception as e:  # 권한 없음 등 — features_json.fill과 기본 창만 사용
+            warn = f"trade_journal 조회 불가({type(e).__name__}) — 지연 체결 매칭은 features_json.fill과 기본 창만 사용"
         try:
             for r in await conn.fetch(SQL_INDEX, start, end):
                 if r["change_rate"] is not None:
                     index[(r["d"], str(r["index_code"]))] = float(r["change_rate"])
         except Exception as e:  # 권한 없음 등 — 스냅샷 kospi_rate로 폴백
-            warn = f"market_index_daily 조회 불가({type(e).__name__}) — 스냅샷 kospi_rate만 사용"
-        return {"decisions": decisions, "guards": guards, "trades": trades, "bars": bars, "ohlc": ohlc, "index": index, "warn": warn}
+            w = f"market_index_daily 조회 불가({type(e).__name__}) — 스냅샷 kospi_rate만 사용"
+            warn = f"{warn}; {w}" if warn else w
+        return {"decisions": decisions, "guards": guards, "trades": trades, "bars": bars, "ohlc": ohlc, "index": index,
+                "journal_late": journal_late, "warn": warn}
     finally:
         await conn.close()
 
@@ -764,13 +863,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--include-skip", action="store_true", help="AI SKIP 결정도 대조군으로 별도 집계")
     ap.add_argument("--json", action="store_true", help="마크다운 대신 JSON 출력")
     ap.add_argument("--records", action="store_true", help="--json에 결정별 레코드 포함")
-    ap.add_argument("--fill-window-min", type=int, default=10, help="결정 후 체결로 매칭할 최대 분(기본 10)")
+    ap.add_argument("--fill-window-min", type=int, default=None,
+                    help="(c) 기본 창: 결정 후 체결로 매칭할 최대 분(기본 10). features_json.fill·지연체결 매매일지 매칭은 이 값과 무관하게 먼저 적용")
     ap.add_argument("--dedupe-symbol-day", action="store_true",
                     help="모든 표를 종목-일 대표 결정 1건만 집계(체결 우선, 없으면 가장 이른 결정). 기본 off")
     ap.add_argument("--stop-sim", type=float, default=None, metavar="PCT",
                     help="진입가 대비 -PCT%% 손절 가정 가상 결과(일봉 저가, 권장 2.0). 기본 off")
     ap.add_argument("--fallback-day-close", action="store_true", help="가격이 없는 결정은 결정일 종가를 기준가로 사용")
     a = ap.parse_args(argv)
+    a.fill_window_explicit = a.fill_window_min is not None
+    if a.fill_window_min is None:
+        a.fill_window_min = 10
+    elif a.fill_window_min < 0:
+        ap.error("--fill-window-min은 0 이상이어야 합니다")
     if a.start > a.end:
         ap.error("--start가 --end보다 늦습니다")
     if a.stop_sim is not None and not (0 < a.stop_sim < 100):
@@ -793,12 +898,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[경고] {data['warn']}", file=sys.stderr)
     params = {"start": a.start, "end": a.end, "include_skip": a.include_skip,
               "fill_window_min": a.fill_window_min, "fallback_day_close": a.fallback_day_close}
+    if a.fill_window_explicit:
+        params["fill_window_explicit"] = True
     if a.dedupe_symbol_day:
         params["dedupe_symbol_day"] = True
     if a.stop_sim:
         params["stop_sim"] = a.stop_sim
     rep = build_report(data["decisions"], data["guards"], data["trades"], data["bars"], data["index"], params,
-                       ohlc_by_symbol=data["ohlc"])
+                       ohlc_by_symbol=data["ohlc"], journal_late=data.get("journal_late"))
     print(to_json(rep, a.records) if a.json else render_markdown(rep))
     return 0
 

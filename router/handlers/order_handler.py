@@ -324,6 +324,7 @@ async def handle_proposal_response(
                         redis, order_no=order["order_no"], symbol=symbol, side="BUY", bot="stock_trader",
                         requested_qty=requested_qty, recorded_qty=filled_qty,
                         strategy=target.get("strategy", "제안"), price=fill_price,
+                        name=target["name"], journal_source="auto",  # 원 체결 journal(PROPOSE_APPROVED)과 같은 source
                     )
                 await log_journal_fn("stock_trader", symbol, target["name"], "buy",
                                       target.get("strategy", "제안"), "주인 승인", "PROPOSE_APPROVED",
@@ -654,6 +655,7 @@ async def handle_trade_command(
                     redis, order_no=result["order_no"], symbol=symbol, side=action.upper(), bot="stock_trader",
                     requested_qty=qty, recorded_qty=filled_qty, strategy=_strategy_tag, price=fill_price,
                     cost_basis_avg_price=avg_price if (is_sell and avg_price > 0) else None,
+                    name=name, journal_source="chat",  # 원 체결 journal(source="chat")과 같은 source
                 )
             # 체결 즉시 보유/계좌 캐시 무효화 — 화면에 옛 데이터 남는 것 방지
             try:

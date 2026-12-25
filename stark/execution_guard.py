@@ -18,6 +18,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
@@ -1136,6 +1137,18 @@ async def precheck(symbol: str, action: str, bot: str, *, pool: Any, redis: Any)
     return None
 
 
+_SECRET_URL_RE = re.compile(r"https?://\S+")
+_SECRET_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_\-]+")
+
+
+def _safe_exc_text(e: BaseException) -> str:
+    """부가 후처리 예외를 로그에 남길 때 쓴다 — 예외 문구에 URL(텔레그램 봇 토큰이 경로에 들어간다)·
+    토큰이 섞일 수 있어 URL/봇 토큰 패턴을 가리고 길이를 제한한다([AT] fix/late-fill-journal-and-finalize-guard)."""
+    msg = _SECRET_BOT_TOKEN_RE.sub("bot<masked>", str(e))
+    msg = _SECRET_URL_RE.sub("<url>", msg)
+    return f"{type(e).__name__}: {msg[:120]}"
+
+
 async def _finalize_filled_order(
     *, symbol: str, name: str, bot: str, action: str, action_kr: str, price: float, qty: float,
     strategy: str, reason: str, is_buy: bool, is_small: bool, reply: str,
@@ -1185,19 +1198,28 @@ async def _finalize_filled_order(
             """, bot, "stock", symbol, action.upper(), float(price), float(qty), float(price * qty), strategy, pnl)
 
     fill_note = partial_fill_note(qty, requested_qty)
+    # [AT] fix/late-fill-journal-and-finalize-guard: 아래 부가 처리(추적 등록·결정 연결·텔레그램·메모리·매매일지)는
+    # 각각 예외를 삼키고 로그만 남긴다 — 하나가 실패해도 이후 단계(상태 정리·후속 흐름)를 막지 않는다.
     if fill_note and order_no and redis is not None:
-        await register_partial_fill(
-            redis, order_no=order_no, symbol=symbol, side=action.upper(), bot=bot,
-            requested_qty=requested_qty, recorded_qty=qty, strategy=strategy,
-            price=price, cost_basis_avg_price=pre_avg_price if not is_buy else None,
-            decision_id=decision_id if is_buy else None,
-        )
+        try:
+            await register_partial_fill(
+                redis, order_no=order_no, symbol=symbol, side=action.upper(), bot=bot,
+                requested_qty=requested_qty, recorded_qty=qty, strategy=strategy,
+                price=price, cost_basis_avg_price=pre_avg_price if not is_buy else None,
+                decision_id=decision_id if is_buy else None,
+                name=name, journal_source="auto",  # 원 체결 journal(log_journal_fn 기본 source)과 같은 값
+            )
+        except Exception as e:
+            logger.warning(f"부분체결 추적 등록 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
     if is_buy and decision_id and pool is not None and qty > 0:
         # [AT] feat/decision-fill-link: 체결 결과를 원 결정 행(features_json.fill)에 연결. 예외를 던지지 않는다.
-        await link_fill(
-            pool, symbol=symbol, side="buy", strategy=strategy, decision_id=decision_id,
-            filled_qty=qty, avg_price=price, late=False,
-            source="immediate" if label == "완료" else "recon")
+        try:
+            await link_fill(
+                pool, symbol=symbol, side="buy", strategy=strategy, decision_id=decision_id,
+                filled_qty=qty, avg_price=price, late=False,
+                source="immediate" if label == "완료" else "recon")
+        except Exception as e:
+            logger.warning(f"체결→결정 연결 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
     label_text = "일부 체결" if fill_note else label
     emoji = "📈" if action == "buy" else "📉"
     msg = (
@@ -1208,7 +1230,10 @@ async def _finalize_filled_order(
         + f"전략: {strategy}\n"
         f"한강뷰매니저 판단: {reply[:80]}"
     )
-    await send_telegram_fn(msg)
+    try:
+        await send_telegram_fn(msg)
+    except Exception as e:
+        logger.warning(f"체결 알림 전송 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
     from common.telegram import CHANNEL_SLIM  # 지연 임포트(테스트 환경에 aiohttp 없어도 동작)
     if send_channel_fn and not CHANNEL_SLIM:
         # 매수·매도 체결 알림(개별)은 개인방+채널 둘 다 — 채널엔 한 줄 요약만(금액 없이
@@ -1220,7 +1245,7 @@ async def _finalize_filled_order(
                 channel_line += f" ({pnl_rate:+.1f}%)"
             await send_channel_fn(channel_line)
         except Exception as e:
-            logger.warning(f"채널 체결 요약 전송 실패: {e}")
+            logger.warning(f"채널 체결 요약 전송 실패: {_safe_exc_text(e)}")
     logger.info(f"✅ Jarvis 자동 {action_kr}({label_text}): {symbol} {price:,}원 × {qty}주")
     try:
         for k in ("cache:positions:stock", "cache:account:stock"):
@@ -1251,12 +1276,18 @@ async def _finalize_filled_order(
             logger.warning(f"매수 체결 종목 watchlist 활성화 실패(무시) [{symbol}]: {e}")
 
     if save_trade_memory_fn:
-        await save_trade_memory_fn(symbol=symbol, action=action_kr, price=float(price),
-                                    amount=float(price * qty), result="성공", reason=reason)
-    await log_journal_fn(bot, symbol, name, action, strategy, reason,
-                          "EXECUTE_SMALL" if is_small else "EXECUTE",
-                          reply, True, True, price, qty,
-                          low_price=low_price, surge_5d=surge_5d)
+        try:
+            await save_trade_memory_fn(symbol=symbol, action=action_kr, price=float(price),
+                                        amount=float(price * qty), result="성공", reason=reason)
+        except Exception as e:
+            logger.warning(f"매매 메모리 저장 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
+    try:
+        await log_journal_fn(bot, symbol, name, action, strategy, reason,
+                              "EXECUTE_SMALL" if is_small else "EXECUTE",
+                              reply, True, True, price, qty,
+                              low_price=low_price, surge_5d=surge_5d)
+    except Exception as e:
+        logger.warning(f"매매일지 기록 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
     result = {"success": True, "executed": True, "jarvis_reply": reply}
     if pnl is not None:
         result["pnl"] = pnl

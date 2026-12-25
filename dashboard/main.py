@@ -655,6 +655,59 @@ SCAN_MAX_CHANGE_PCT = 15.0  # 당일 등락률이 이 값(%) 초과면 감시 �
 # _kis_scan_candidates가 최근 호출에서 당일 등락률 초과로 제외한 종목 수(_intraday_scan 텔레그램 요약용)
 _last_kis_scan_surge_excluded = 0
 
+# [AT] fix/scan-surge-prefilter — 스캔 단계 급등 사전 제외(surge_block 기준 재사용).
+# 스캔 1회 동안 제외된 종목 [{"symbol","name","pct5","pct1"}]. 스캐너가 시작 시 clear()하고
+# pykrx 경로·KIS 경로가 append한다(텔레그램/로그 표시용, 매매 판단에는 쓰지 않는다).
+_last_scan_surge_prefiltered: list = []
+
+
+def _scan_surge_prefilter_enabled() -> bool:
+    """env SCAN_SURGE_PREFILTER(기본 true). 0/false/no/off면 기존 동작(사전 제외 없음)."""
+    v = os.getenv("SCAN_SURGE_PREFILTER")
+    if v is None or not v.strip():
+        return True
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _scan_surge_check(closes) -> Optional[Dict[str, Any]]:
+    """과거→최신 종가 목록의 마지막 봉을 '현재가', 그 이전 봉들을 '완성된 종가'로 보고
+    protective_rules.surge_pcts/evaluate_surge로 surge_block 대상인지 판정한다(임계값은
+    config.SURGE_5D_BLOCK_PCT/SURGE_1D_BLOCK_PCT 그대로). 대상이면 {"pct5","pct1","reason"},
+    아니거나 데이터 부족·오류·비활성(SCAN_SURGE_PREFILTER=false)이면 None(fail-open)."""
+    if not _scan_surge_prefilter_enabled():
+        return None
+    try:
+        if closes is None or len(closes) < 2:
+            return None
+        base = [float(x) for x in closes[:-1]]
+        pct5, pct1 = protective_rules.surge_pcts(base, float(closes[-1]))
+        return protective_rules.evaluate_surge(pct5, pct1)
+    except Exception:
+        return None
+
+
+def _fmt_scan_surge_prefiltered(items=None, limit: int = 5) -> str:
+    """급등 사전 제외 요약 한 덩어리(없으면 빈 문자열). 같은 종목은 한 번만 센다."""
+    items = _last_scan_surge_prefiltered if items is None else items
+    seen, uniq = set(), []
+    for it in items:
+        if it["symbol"] in seen:
+            continue
+        seen.add(it["symbol"])
+        uniq.append(it)
+    if not uniq:
+        return ""
+
+    def _p(v):
+        return "-" if v is None else f"{v:+.1f}%"
+    lines = [f"급등 사전제외 {len(uniq)}종목 (surge_block 기준):"]
+    for it in uniq[:limit]:
+        lines.append(f"· {it.get('name') or it['symbol']}({it['symbol']}) "
+                     f"5일 {_p(it.get('pct5'))} 당일 {_p(it.get('pct1'))}")
+    if len(uniq) > limit:
+        lines.append(f"외 {len(uniq) - limit}종목")
+    return "\n".join(lines)
+
 
 async def _kis_scan_candidates() -> list:
     """KRX(pykrx) 차단 시 폴백: KIS 거래량순위 → KIS 일봉으로 스코어링"""
@@ -716,6 +769,7 @@ async def _kis_scan_candidates() -> list:
         start = (datetime.now(KST) - _td(days=60)).strftime("%Y%m%d")
         results = []
         excluded_surge = []
+        prefiltered_surge = []  # [AT] fix/scan-surge-prefilter
         for symbol, name in universe:
             try:
                 # 특수증권 제외: 6자리 숫자 보통주(끝 0)만, 스팩 제외
@@ -773,6 +827,14 @@ async def _kis_scan_candidates() -> list:
                 score += (1 if momentum_5d > 1.5 else 0)
                 score += (1 if (ma_trend_ok and not golden_cross) else 0)
                 if score >= 4:
+                    # [AT] fix/scan-surge-prefilter: surge_block 대상은 후보에서 뺀다. 여기서 빼므로 아래
+                    # 정렬·상위 20 절단에서 다음 순위가 자동으로 채워진다(backfill). 데이터 부족은 fail-open.
+                    _sg = _scan_surge_check(closes)
+                    if _sg:
+                        logger.info(f"🔍 급등 사전제외: {name or symbol}({symbol}) {_sg['reason']}")
+                        prefiltered_surge.append({"symbol": symbol, "name": name or symbol,
+                                                  "pct5": _sg.get("pct5"), "pct1": _sg.get("pct1")})
+                        continue
                     results.append({"symbol": symbol, "name": name or symbol, "change": change,
                                     "vol_ratio": vol / vol_avg if vol_avg > 0 else 1,
                                     "golden_cross": golden_cross, "score": score, "close": int(close),
@@ -783,7 +845,9 @@ async def _kis_scan_candidates() -> list:
 
     global _last_kis_scan_surge_excluded
     _last_kis_scan_surge_excluded = len(excluded_surge)
-    logger.info(f"🔍 KIS 폴백 스캔 완료: {len(results)}종목 통과, 급등 제외 {len(excluded_surge)}종목")
+    _last_scan_surge_prefiltered.extend(prefiltered_surge)
+    logger.info(f"🔍 KIS 폴백 스캔 완료: {len(results)}종목 통과, 급등 제외 {len(excluded_surge)}종목, "
+                f"급등 사전제외 {len(prefiltered_surge)}종목")
     # 종목명 캐시 보강 (pykrx 실패 시에도 이름 표시 가능)
     try:
         for r_ in results:
@@ -824,6 +888,7 @@ async def _jarvis_stock_scanner():
         now_kst = datetime.now(KST)
         _scan_t0 = _time.monotonic()  # [AT] feat/scan-timing — 전체 소요시간 측정
         logger.info("🔍 Jarvis 전종목 스캔 시작...")
+        _last_scan_surge_prefiltered.clear()  # [AT] fix/scan-surge-prefilter
 
         # 08:30 스캔은 장 시작 전이라 '오늘' 데이터가 아직 없음.
         # pykrx가 실제 보유한 최근 거래일 기준으로 분석해야 함.
@@ -861,7 +926,7 @@ async def _jarvis_stock_scanner():
             import time as _t
             import concurrent.futures
             results = []
-            stats = {"total": 0, "no_data": 0, "low_price": 0, "scored": 0, "err": 0}
+            stats = {"total": 0, "no_data": 0, "low_price": 0, "scored": 0, "err": 0, "surge": 0}
             fetch_elapsed = 0.0  # [AT] feat/scan-timing — 데이터 조회(get_market_ohlcv) 누적 소요
             score_elapsed = 0.0  # [AT] feat/scan-timing — 스코어링 계산 누적 소요
             fetch_fail_count = 0  # [AT] fix/scan-parallel — 조회 실패(예외) 종목 수
@@ -1022,6 +1087,15 @@ async def _jarvis_stock_scanner():
                                     name = pykrx_stock.get_market_ticker_name(ticker)
                                     if name and "스팩" in name:
                                         continue
+                                    # [AT] fix/scan-surge-prefilter: surge_block 대상 제외(fail-open). 결과에
+                                    # 넣기 전에 빼므로 아래 상위 20 절단에서 다음 순위가 채워진다(backfill).
+                                    _sg = _scan_surge_check(closes)
+                                    if _sg:
+                                        stats["surge"] += 1
+                                        _last_scan_surge_prefiltered.append({
+                                            "symbol": ticker, "name": name or ticker,
+                                            "pct5": _sg.get("pct5"), "pct1": _sg.get("pct1")})
+                                        continue
                                     stats["scored"] += 1
                                     results.append({
                                         "symbol": ticker,
@@ -1043,7 +1117,7 @@ async def _jarvis_stock_scanner():
                     logger.error(f"🔍 {market} 스캔 오류: {e}")
                     continue
             logger.info(f"🔍 스캔 통계: 전체 {stats['total']} · 데이터부족 {stats['no_data']} · "
-                        f"동전주 {stats['low_price']} · 통과 {stats['scored']} · 오류 {stats['err']}")
+                        f"동전주 {stats['low_price']} · 급등제외 {stats['surge']} · 통과 {stats['scored']} · 오류 {stats['err']}")
             # [AT] feat/scan-timing — 데이터 조회/스코어링 단계별 소요시간도 함께 반환
             # [AT] fix/scan-parallel — 조회 종목수·실패 종목수도 함께 반환(헬스리포트 계측용)
             return (sorted(results, key=lambda x: x["score"], reverse=True)[:20], fallback_markets,
@@ -1171,6 +1245,10 @@ async def _jarvis_stock_scanner():
             msg += f" · 보유 {len(held_symbols)}종목 유지"
         if added:
             msg += f"\n신규 {len(added)}종목:\n" + "\n".join(added[:10])
+        _surge_line = _fmt_scan_surge_prefiltered()  # [AT] fix/scan-surge-prefilter
+        if _surge_line:
+            msg += "\n" + _surge_line
+            logger.info("🔍 " + _surge_line.replace("\n", " | "))
         _notify_t0 = _time.monotonic()  # [AT] feat/scan-timing
         await _send_telegram(msg, dest="personal")
         logger.info(f"⏱️ [아침스캔] 알림발송 {_time.monotonic()-_notify_t0:.2f}s · "
@@ -2212,6 +2290,7 @@ async def _intraday_scan():
         from common.telegram import CHANNEL_SLIM
         now_kst = datetime.now(KST)
         logger.info("🔍 장중 보충 스캔 시작 [%s]", now_kst.strftime("%H:%M"))
+        _last_scan_surge_prefiltered.clear()  # [AT] fix/scan-surge-prefilter
         candidates = await _kis_scan_candidates()
         if not candidates:
             logger.info("🔍 장중 스캔: 신규 후보 없음")
@@ -2253,6 +2332,9 @@ async def _intraday_scan():
                    f"신규 감시 {len(added)}종목:\n" + "\n".join(lines))
             if _last_kis_scan_surge_excluded:
                 msg += f"\n급등 제외 {_last_kis_scan_surge_excluded}종목"
+            _surge_line = _fmt_scan_surge_prefiltered()  # [AT] fix/scan-surge-prefilter
+            if _surge_line:
+                msg += "\n" + _surge_line
             await _send_telegram(msg, dest="personal" if CHANNEL_SLIM else "channel")
             logger.info("🔍 장중 스캔: %d종목 추가(표시), %d종목 등록", len(added), registered)
         else:

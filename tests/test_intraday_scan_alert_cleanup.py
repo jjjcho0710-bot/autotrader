@@ -255,7 +255,11 @@ class TestKisScanCandidatesSurgeFilter(unittest.IsolatedAsyncioTestCase):
 
         self._set_handler(handler)
 
-        results = await dm._kis_scan_candidates()
+        # [AT] fix/scan-surge-prefilter: 당일 +15%는 surge_block(+7%) 사전 제외 대상이 되었다.
+        # 이 테스트는 SCAN_MAX_CHANGE_PCT 경계만 검증하므로 사전 제외를 끄고 확인한다.
+        import os
+        with patch.dict(os.environ, {"SCAN_SURGE_PREFILTER": "false"}):
+            results = await dm._kis_scan_candidates()
 
         self.assertIsNotNone(results)
         self.assertIn(symbol, {r["symbol"] for r in results})

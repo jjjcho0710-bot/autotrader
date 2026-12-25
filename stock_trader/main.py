@@ -1195,6 +1195,25 @@ class StockTrader:
             finally:
                 self._selling.discard(symbol)
 
+    async def _note_short_history_skip(self, symbol: str, n_rows: int):
+        """일봉 21행 미만이라 신호 계산을 건너뛴 종목을 기록한다(관측 전용 — 매매 판단 불변).
+        같은 종목은 하루 1회만 WARNING 로그를 남기고(사이클마다 반복 금지), Redis 집합
+        health:short_history:YYYY-MM-DD에 종목을 모아 일일 점검 리포트가 집계한다(7일 TTL).
+        어떤 오류도 사이클을 막지 않는다."""
+        try:
+            today = datetime.now(KST).date()
+            if getattr(self, "_short_history_logged_date", None) != today:
+                self._short_history_logged_date = today
+                self._short_history_logged = set()
+            if symbol not in self._short_history_logged:
+                self._short_history_logged.add(symbol)
+                logger.warning(f"⚠️ [{symbol}] 일봉 {n_rows}행(<21) — 신호 계산 건너뜀(일봉 부족)")
+            key = f"health:short_history:{today.isoformat()}"
+            await cache.client.sadd(key, symbol)
+            await cache.client.expire(key, 86400 * 7)
+        except Exception as e:
+            logger.debug(f"일봉 부족 skip 기록 실패(무시): {e}")
+
     async def _run_cycle(self):
         active_strategies = self.get_all_active_strategies()
         if not active_strategies:
@@ -1807,6 +1826,8 @@ class StockTrader:
 
             rows = await db.get_recent_ohlcv(symbol, limit=100, asset="stock", daily=True)
             if len(rows) < 21:
+                # [AT] fix/scan-surge-prefilter-and-collect-gate: 동작은 그대로(skip) — 가시화만 추가.
+                await self._note_short_history_skip(symbol, len(rows))
                 continue
 
             prices = [float(r["close"]) for r in rows]

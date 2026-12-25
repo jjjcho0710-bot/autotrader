@@ -289,9 +289,10 @@ class TestLoopMarketHoursGating(unittest.IsolatedAsyncioTestCase):
     async def test_after_hours_daily_collect_path_still_runs(self):
         """일봉(daily.collect_all) 경로는 서버 시간(UTC) 16시 이후 기준으로,
         KST 장 시간 검사와 무관하게 그대로 호출된다(이번 수정 범위 밖, 기존 유지 확인).
-        UTC 16:30 = KST 다음날(화) 01:30 → 장외라 kis.collect_all은 건너뛴다."""
+        UTC 16:30 = KST 다음날(수) 01:30 → 장외라 kis.collect_all은 건너뛴다."""
         self.collector.last_daily_collect = None
-        await self._run_one_cycle(datetime(2026, 10, 5, 16, 30, 0))  # 월요일 UTC 16:30
+        # 화요일 UTC 16:30(10/5 월요일은 휴장일이라 일봉 게이트가 건너뛴다 — fix/scan-surge-prefilter-and-collect-gate)
+        await self._run_one_cycle(datetime(2026, 10, 6, 16, 30, 0))
         self.collector.kis.collect_all.assert_not_awaited()
         self.collector.daily.collect_all.assert_awaited_once()
 

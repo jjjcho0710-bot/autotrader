@@ -58,7 +58,7 @@ from learning.repository import (
 )
 from router import intent_router
 from router.handlers import directive_handler, order_handler, setting_handler, watchlist_handler
-from stark import context_collector, decision_engine, execution_guard
+from stark import context_collector, decision_engine, decision_snapshot, execution_guard
 from stark.decision_logger import get_recent_decisions, get_decisions_by_symbol
 from bot import telegram_bot
 from dashboard import kis_history_reconcile as _kis_recon
@@ -7698,8 +7698,14 @@ async def _jarvis_signal_impl(request: Request):
                 except Exception as _se:
                     logger.warning(f"섀도 기록 생성 실패(무시): {_se}")
                 signal["shadow_features"] = _shadow
+            # [AT] feat/decision-feature-snapshot: AI 결정 행에 판단 근거 스냅샷을 함께 저장(관찰 전용, 기존 키 유지).
+            # 보호규칙·사이징·체결 결과는 아래에서 같은 행에 finalize()로 병합한다.
+            signal["qty_requested"] = signal.get("qty")
+            _snap = decision_snapshot.build_snapshot(signal, _shadow)
+            if _snap:
+                signal["shadow_features"] = _snap
             decision = await decision_engine.decide(signal, analysis_prompt, ask_llm_fn=_ask_openwebui,
-                                                    pool=db_pool, features=_shadow)
+                                                    pool=db_pool, features=_snap or _shadow)
             jarvis_reply = decision["reply"]
             is_small = decision["is_small"]
             should_execute = decision["should_execute"]
@@ -7765,6 +7771,10 @@ async def _jarvis_signal_impl(request: Request):
                 )
                 await _log_journal(bot, symbol, name, action, strategy, reason,
                                    "SKIP", reason_text, False, False, price, qty)
+                await decision_snapshot.finalize(
+                    db_pool, decision, signal,
+                    {"success": True, "executed": False, "skipped": True,
+                     "blocked": "size_below_one_share", "reason": reason_text}, qty)
                 return {
                     "success": True,
                     "executed": False,
@@ -7840,7 +7850,7 @@ async def _jarvis_signal_impl(request: Request):
                 else:
                     # 주식 매매 — 실행 레이어(stark/execution_guard.py)가 KIS 실주문과
                     # 매매기록/텔레그램 보고/캐시 무효화/매매일지까지 전담한다.
-                    return await execution_guard.execute(
+                    _exec_result = await execution_guard.execute(
                         signal, decision, pool=db_pool, redis=redis_client,
                         kis_order_fn=_kis_stock_order,
                         send_telegram_fn=lambda text: _send_telegram(text, chat_id, token, dest="personal"),
@@ -7853,11 +7863,14 @@ async def _jarvis_signal_impl(request: Request):
                         get_market_index_fn=get_market_index,
                         get_kis_token_fn=get_kis_token,  # [AT] fix/surge-block-data-reliability: 공유 토큰
                     )
+                    await decision_snapshot.finalize(db_pool, decision, signal, _exec_result)
+                    return _exec_result
             else:
                 # 4. 건너뜀 — 텔레그램 알림 없이 로그·채점 기록만 (완전자동화 후 SKIP은 액션 불필요)
                 logger.info(f"⏭️ Jarvis가 {action_kr} 신호 건너뜀: {symbol}")
                 await _log_journal(bot, symbol, name, action, strategy, reason,
                                    "SKIP", jarvis_reply, False, False, price, qty)
+                await decision_snapshot.finalize(db_pool, decision, signal, None)
                 return {"success": True, "executed": False, "jarvis_reply": jarvis_reply}
 
         # (2) 매수 판단과 주문을 하나의 asyncio.Lock으로 직렬화

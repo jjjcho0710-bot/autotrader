@@ -1605,6 +1605,94 @@ async def _get_active_stop_loss_display() -> str:
     return f"{stop_loss:+.0f}%"
 
 
+# ── 대시보드 보유 카드 손절·익절 문구(표시 전용, [AT] fix/dashboard-stoploss-label) ──────────
+# 아래 두 값은 매매 판정에 쓰이지 않는 "표시용 사본"이다. 실제 기준은 stock_trader/main.py의
+# StockTrader.classify_exit_band(+10% 이상 = HALF_LOCK_TRAIL)와 StockTrader.TRAILING_STOP_PCT이며,
+# 값이 어긋나면 tests/test_exit_rule_display.py가 실패한다. 매매 로직은 여기서 바뀌지 않는다.
+_EXIT_DISPLAY_TRAIL_START_PCT = 10
+_EXIT_DISPLAY_TRAIL_DROP_PCT = 3
+_EXIT_DISPLAY_UNAVAILABLE = "설정 확인 불가"
+# 고정% 익절이 없고 신호(exit)로 매도하는 전략(check_take_profit == False)
+_EXIT_DISPLAY_SIGNAL_SELL = ("RSI반등", "볼린저밴드")
+
+
+def _build_exit_rule_display(strategies) -> dict:
+    """활성 전략 목록 [(name, params)] -> 보유 카드용 손절·익절 문구(순수 함수, DB 접근 없음).
+    손절은 position_sizing.resolve_stop_loss_pct 안전 범위(2~15%) 안의 값만 그대로 쓰고, 키 없음·
+    비숫자·범위 밖·활성 전략 없음이면 거짓 숫자를 넣지 않고 "설정 확인 불가"로 표시한다."""
+    from common import position_sizing
+    trail = (f"보유 수익 +{_EXIT_DISPLAY_TRAIL_START_PCT}% 이상 시 "
+             f"고점 대비 -{_EXIT_DISPLAY_TRAIL_DROP_PCT}%p 트레일링")
+    stops = []
+    ma_tp = None
+    signal_names = []
+    stop_ok = bool(strategies)
+    tp_ok = True
+    for name, params in strategies or []:
+        params = params if isinstance(params, dict) else {}
+        raw = params.get("stop_loss")
+        if raw is None:
+            stop_ok = False
+        else:
+            pct, ok = position_sizing.resolve_stop_loss_pct(raw)
+            if ok:
+                stops.append(pct)
+            else:
+                stop_ok = False
+        if name == "MA크로스":
+            try:
+                ma_tp = float(params.get("take_profit", 5))  # 키 없으면 build_strategy 기본값 5
+            except (TypeError, ValueError):
+                tp_ok = False
+        elif name in _EXIT_DISPLAY_SIGNAL_SELL:
+            signal_names.append(name)
+    if stop_ok and stops:
+        lo, hi = min(stops), max(stops)
+        stop_txt = f"손절 -{lo:g}%" if lo == hi else f"손절 -{lo:g}%~-{hi:g}%"
+        stop_txt += " (전략 설정)"
+    else:
+        stop_txt = f"손절 {_EXIT_DISPLAY_UNAVAILABLE}"
+    tp_parts = []
+    if ma_tp is not None and tp_ok:
+        tp_parts.append(f"MA크로스 +{ma_tp:g}%")
+    if signal_names:
+        tp_parts.append("·".join(signal_names) + " 신호 매도")
+    if not tp_ok:
+        tp_txt = f"익절 {_EXIT_DISPLAY_UNAVAILABLE}"
+    elif tp_parts:
+        tp_txt = "익절 " + ", ".join(tp_parts)
+    elif not strategies:
+        tp_txt = f"익절 {_EXIT_DISPLAY_UNAVAILABLE}"
+    else:
+        tp_txt = ""
+    text = " · ".join(x for x in (stop_txt, tp_txt, trail) if x)
+    return {"success": True, "text": text, "stop_loss_ok": bool(stop_ok and stops)}
+
+
+async def _get_exit_rule_display_raw() -> dict:
+    """strategy_config(bot='stock_trader') 활성 전략을 읽기 전용으로 조회해 문구를 만든다.
+    조회 실패는 폴백 숫자 없이 "설정 확인 불가" 문구로 응답한다."""
+    strategies = []
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT name, params FROM strategy_config WHERE bot='stock_trader' AND is_active=TRUE")
+        for r in rows:
+            params = r["params"]
+            if isinstance(params, str):
+                params = json.loads(params)
+            strategies.append((r["name"], params))
+    except Exception as e:
+        logger.warning(f"보유 카드 손절·익절 문구 조회 실패(설정 확인 불가로 표시): {e}")
+        strategies = []
+    return _build_exit_rule_display(strategies)
+
+
+@app.get("/api/strategy/exit-rule-display")
+async def get_exit_rule_display():
+    return await _get_exit_rule_display_raw()
+
+
 async def _jarvis_daily_plan_current_state() -> str:
     """'오늘의 작전' 프롬프트에 주입할 [현재 상태] 블록 — 보유 종목수/한도/현금/종목당 매수 상한.
     조회에 실패한 항목은 '확인 불가'로 표시한다(지어내지 않음). 10/2 실측 문제(보유 10종목이

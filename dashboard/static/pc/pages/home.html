@@ -167,11 +167,24 @@ async function loadPos(mode){
     posMeta.innerHTML=`<span>${p.qty}주 · 평단 <b style="color:var(--br)">${won(p.avg_price)}</b></span>
       <span>현재 <b style="color:var(--br)">${won(p.cur_price)}</b></span>
       <span class="${cls(p.pnl)}"><b>${won(p.pnl)} (${pct(rate)})</b></span>
-      <span style="color:var(--dim)">손절 -7% 상의 · 익절 +5% 트레일링</span>
+      <span id="exitRuleTxt" style="color:var(--dim)"></span>
       <button onclick="openChart('${p.symbol}','${(p.name||p.symbol).replace(/'/g,"")}',${p.avg_price||0})"
         style="background:var(--bd);border:1px solid var(--bd);color:var(--gd);border-radius:8px;padding:5px 12px;font-size:11px;">📈 차트 크게</button>`;
+    loadExitRule();
     await drawBigFor(activeSym, p.avg_price, mode);
   }catch(e){}
+}
+// 손절·익절 문구: 서버가 strategy_config 활성 전략에서 만든 값을 textContent로만 넣는다(표시 전용).
+let exitRuleCache=null;
+async function loadExitRule(){
+  const el=document.getElementById('exitRuleTxt'); if(!el) return;
+  if(exitRuleCache){el.textContent=exitRuleCache;return;}
+  el.textContent='손절·익절 설정 확인 중…';
+  let t='손절·익절 설정 확인 불가';
+  try{const r=await fetch('/api/strategy/exit-rule-display');const j=await r.json();
+    if(j&&j.success&&typeof j.text==='string'&&j.text){t=j.text; if(j.stop_loss_ok) exitRuleCache=t;}
+  }catch(e){}
+  el.textContent=t;
 }
 window.selPos=async s=>{activeSym=s;await loadPos('select');};
 

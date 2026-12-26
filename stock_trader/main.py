@@ -16,6 +16,7 @@ from common import position_sizing
 from common import protective_rules
 from common.fill_recording import resolve_fill_price
 from common.late_fill_tracker import register_partial_fill
+from common.exit_decision_log import log_exit_judgment
 from common.market_calendar import is_trading_day, is_calendar_stale, CALENDAR_COVERS_THROUGH
 from kis_trader import KISTrader
 from ml_report import build_ml_report_text
@@ -1515,6 +1516,8 @@ class StockTrader:
                         await cache.client.setex(f"exit_ai_cool:{symbol}", 1800, "1")
                         import aiohttp as http
                         decision, reason = "HOLD", ""
+                        judge_status, judge_error = None, None  # [AT] feat/exit-decision-log (관찰 전용)
+                        _judge_t0 = _time.monotonic()
                         try:
                             async with http.ClientSession() as session:
                                 resp = await session.post(
@@ -1526,8 +1529,24 @@ class StockTrader:
                                 dj = await resp.json()
                                 decision = dj.get("decision", "HOLD")
                                 reason = dj.get("reason", "")
+                                judge_status = dj.get("status")
                         except Exception as de:
                             logger.warning(f"익절 판단 요청 실패 [{symbol}]: {de}")
+                            judge_error = ("timeout" if isinstance(de, (asyncio.TimeoutError, TimeoutError))
+                                           else "request_error")
+                            if not reason:
+                                reason = f"요청 실패: {type(de).__name__}"
+
+                        # [AT] feat/exit-decision-log: 판단 1건을 stark_decisions 에 기록(관찰 전용).
+                        # 위 판단 결과·아래 매도 로직은 건드리지 않으며, 기록 실패는 여기서 격리한다.
+                        try:
+                            await log_exit_judgment(
+                                db.pool, symbol=symbol, name=pos.get("name", symbol), strategy=sell_strat,
+                                decision=decision, reason=reason, status=judge_status, call_error=judge_error,
+                                qty=qty, avg_price=avg_price, cur_price=cur_price, pnl_rate=pnl_rate,
+                                elapsed_ms=int((_time.monotonic() - _judge_t0) * 1000))
+                        except Exception as le:
+                            logger.warning(f"익절 판단 기록 실패(무시) [{symbol}]: {le}")
 
                         if decision in ("HALF", "ALL") and symbol not in self._selling:
                             self._selling.add(symbol)

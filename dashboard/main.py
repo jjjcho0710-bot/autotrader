@@ -7559,7 +7559,7 @@ async def jarvis_exit_decision(request: Request):
         cur_price = float(body.get("cur_price", 0))
         pnl_rate = float(body.get("pnl_rate", 0))
         if not symbol or qty <= 0:
-            return {"decision": "HOLD", "reason": "데이터 부족"}
+            return {"decision": "HOLD", "reason": "데이터 부족", "status": "no_data"}
 
         ana = await _analyze_chart(symbol, name)
         knowledge = await _get_jarvis_knowledge(6)
@@ -7587,10 +7587,11 @@ async def jarvis_exit_decision(request: Request):
         m = _re_mod.search(r"\b(HOLD|HALF|ALL)\b", (out or "").upper())
         decision = m.group(1) if m else "HOLD"
         reason = (out or "").strip()[:200]
-        return {"decision": decision, "reason": reason}
+        # status 는 기록 전용 추가 필드([AT] feat/exit-decision-log) — decision/reason 값은 그대로.
+        return {"decision": decision, "reason": reason, "status": "ok" if m else "parse_fail"}
     except Exception as e:
         logger.error(f"익절 판단 오류: {e}")
-        return {"decision": "HOLD", "reason": f"판단 오류: {e}"}
+        return {"decision": "HOLD", "reason": f"판단 오류: {e}", "status": "error"}
 
 
 # ── 리스크 기반 포지션 사이징 (PM 승인, 2026-09-30) ────────────────────

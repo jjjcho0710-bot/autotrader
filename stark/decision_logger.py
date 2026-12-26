@@ -24,7 +24,7 @@ features_json 직렬화 방식은 이 저장소의 기존 JSONB 컬럼 관례를
 """
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -101,16 +101,24 @@ async def log_decision(
         return None
 
 
-async def get_recent_decisions(pool: Any, limit: int = 20) -> List[Dict[str, Any]]:
-    """가장 최근 판단 N건 조회 (판단시각 역순)."""
+async def get_recent_decisions(pool: Any, limit: int = 20,
+                               exclude_sources: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    """가장 최근 판단 N건 조회 (판단시각 역순). exclude_sources: 이 source 의 행은 제외(NULL source 는 유지)."""
     if pool is None:
         return []
     try:
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM stark_decisions ORDER BY decided_at DESC LIMIT $1",
-                limit,
-            )
+            if exclude_sources:
+                rows = await conn.fetch(
+                    "SELECT * FROM stark_decisions WHERE (source IS NULL OR source <> ALL($2::text[])) "
+                    "ORDER BY decided_at DESC LIMIT $1",
+                    limit, list(exclude_sources),
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT * FROM stark_decisions ORDER BY decided_at DESC LIMIT $1",
+                    limit,
+                )
         return [_decode_features_json(dict(r)) for r in rows]
     except Exception as e:
         logger.error(f"최근 판단 조회 실패: {e}")
@@ -118,18 +126,27 @@ async def get_recent_decisions(pool: Any, limit: int = 20) -> List[Dict[str, Any
 
 
 async def get_decisions_by_symbol(
-    pool: Any, symbol: str, limit: int = 20
+    pool: Any, symbol: str, limit: int = 20,
+    exclude_sources: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """특정 종목의 판단 이력 조회 (판단시각 역순)."""
+    """특정 종목의 판단 이력 조회 (판단시각 역순). exclude_sources: 이 source 의 행은 제외."""
     if pool is None:
         return []
     try:
         async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM stark_decisions WHERE symbol=$1 "
-                "ORDER BY decided_at DESC LIMIT $2",
-                symbol, limit,
-            )
+            if exclude_sources:
+                rows = await conn.fetch(
+                    "SELECT * FROM stark_decisions WHERE symbol=$1 "
+                    "AND (source IS NULL OR source <> ALL($3::text[])) "
+                    "ORDER BY decided_at DESC LIMIT $2",
+                    symbol, limit, list(exclude_sources),
+                )
+            else:
+                rows = await conn.fetch(
+                    "SELECT * FROM stark_decisions WHERE symbol=$1 "
+                    "ORDER BY decided_at DESC LIMIT $2",
+                    symbol, limit,
+                )
         return [_decode_features_json(dict(r)) for r in rows]
     except Exception as e:
         logger.error(f"종목별 판단 조회 실패({symbol}): {e}")

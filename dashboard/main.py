@@ -60,6 +60,9 @@ from router import intent_router
 from router.handlers import directive_handler, order_handler, setting_handler, watchlist_handler
 from stark import context_collector, decision_engine, decision_snapshot, execution_guard
 from stark.decision_logger import get_recent_decisions, get_decisions_by_symbol
+
+# 관찰 전용 판단 기록(실행·집계와 무관) — stark 판단 목록에서 기본 제외([AT] feat/exit-shadow-judgment)
+OBSERVE_ONLY_SOURCES = ("exit_judge", "exit_shadow")
 from bot import telegram_bot
 from dashboard import kis_history_reconcile as _kis_recon
 from dashboard import health_report as _health_report
@@ -7139,9 +7142,16 @@ async def training_summary(days: int = 14):
 
 
 @app.get("/api/stark/decisions")
-async def stark_decisions(limit: int = 200):
+async def stark_decisions(limit: int = 200, include_observe: bool = False):
+    return await _stark_decisions_raw(limit, include_observe)
+
+
+async def _stark_decisions_raw(limit: int = 200, include_observe: bool = False):
     try:
-        rows = await get_recent_decisions(db_pool, limit)
+        # 관찰 전용 행(exit_judge/exit_shadow)은 기본 목록에서 제외한다([AT] feat/exit-shadow-judgment).
+        # 응답 형태는 그대로. include_observe=true 로 부르면 전부 돌려준다.
+        rows = await get_recent_decisions(db_pool, limit, exclude_sources=(
+            None if include_observe else OBSERVE_ONLY_SOURCES))
         return {"success": True, "data": rows}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -7149,8 +7159,12 @@ async def stark_decisions(limit: int = 200):
 
 @app.get("/api/stark/decisions/{symbol}")
 async def stark_decisions_by_symbol(symbol: str, limit: int = 5):
+    return await _stark_decisions_by_symbol_raw(symbol, limit)
+
+
+async def _stark_decisions_by_symbol_raw(symbol: str, limit: int = 5):
     try:
-        rows = await get_decisions_by_symbol(db_pool, symbol, limit)
+        rows = await get_decisions_by_symbol(db_pool, symbol, limit, exclude_sources=OBSERVE_ONLY_SOURCES)
         return {"success": True, "data": rows}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -7706,6 +7720,110 @@ async def jarvis_exit_decision(request: Request):
     except Exception as e:
         logger.error(f"익절 판단 오류: {e}")
         return {"decision": "HOLD", "reason": f"판단 오류: {e}", "status": "error"}
+
+
+async def _exit_shadow_self_history(symbol: str) -> str:
+    """오늘 이 종목에 대한 자비스 매수 판단 이력(stark/context_collector.py self_history와 같은 조회·문구). 없으면 ""."""
+    try:
+        async with db_pool.acquire() as conn:
+            hist = await conn.fetch("""
+                SELECT jarvis_decision, price, ts
+                FROM trade_journal
+                WHERE symbol=$1 AND bot='stock_trader'
+                  AND jarvis_decision IS DISTINCT FROM 'EXECUTE_LATE_FILL_INCREMENT'
+                  AND DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
+                ORDER BY ts
+            """, symbol)
+        if not hist:
+            return ""
+        skips = [h for h in hist if h["jarvis_decision"] == "SKIP"]
+        return f"- 오늘 매수 판단 {len(hist)}회 (SKIP {len(skips)}회), 첫 판단가 {float(hist[0]['price'] or 0):,.0f}원"
+    except Exception:
+        return ""
+
+
+async def _exit_shadow_holding_minutes(symbol: str) -> Optional[int]:
+    """해당 종목 '현재 보유'의 최초 BUY 체결 시각부터 지금까지 경과 분(trade_history 기준). 계산 불가면 None."""
+    from common import exit_shadow_log as _xs
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT id, side, quantity, ts FROM trade_history
+                WHERE bot='stock_trader' AND asset_type='stock' AND symbol=$1
+                ORDER BY ts, id
+            """, symbol)
+        return _xs.holding_minutes([dict(r) for r in rows], datetime.now(KST))
+    except Exception as e:
+        logger.warning(f"shadow 보유 경과 계산 실패 [{symbol}]: {e}")
+        return None
+
+
+async def _exit_shadow_raw(body: Dict[str, Any]) -> Dict[str, Any]:
+    """보유 종목 보유/매도 의견(관찰 전용). 기존 /api/jarvis/exit_decision 과
+    프롬프트·세션을 섞지 않는다(session_id='exit_shadow'). 이 응답은 어떤 주문에도 쓰이지 않는다."""
+    from common import exit_shadow_log as _xs
+    symbol = str(body.get("symbol", "") or "")
+    name = body.get("name") or symbol
+    try:
+        qty = int(body.get("qty", 0))
+        avg_price = float(body.get("avg_price", 0))
+        cur_price = float(body.get("cur_price", 0))
+        pnl_rate = float(body.get("pnl_rate", 0))
+    except (TypeError, ValueError):
+        return {"opinion": None, "confidence": None, "reason": "입력 오류", "status": "no_data"}
+    if not symbol or qty <= 0:
+        return {"opinion": None, "confidence": None, "reason": "데이터 부족", "status": "no_data"}
+    peak = body.get("peak_price")
+
+    async def _safe(coro, default=""):
+        try:
+            return await coro
+        except Exception:
+            return default
+
+    chart = await _safe(_analyze_chart(symbol, name))
+    directives = _strip_internal_ids(await _safe(_get_active_directives(10)))
+    knowledge = await _safe(_get_jarvis_knowledge(6))
+    lessons = await _safe(_get_jarvis_lessons(3))
+    self_hist = await _safe(_exit_shadow_self_history(symbol))
+    stop_txt = await _safe(_get_active_stop_loss_display(), None)
+    stop_pct = _xs.parse_stop_loss_display(stop_txt)
+    hold_min = await _safe(_exit_shadow_holding_minutes(symbol), None)
+    kospi = kosdaq = None
+    try:
+        res = await get_market_index()
+        d = res.get("data", {}) if isinstance(res, dict) else {}
+        kospi = (d.get("KOSPI") or {}).get("change_rate")
+        kosdaq = (d.get("KOSDAQ") or {}).get("change_rate")
+    except Exception:
+        pass
+    peak_v = float(peak) if isinstance(peak, (int, float)) and peak > 0 else None
+    meta = {
+        "holding_minutes": hold_min, "stop_loss_pct": stop_pct,
+        "stop_distance_pct": _xs.stop_distance_pct(pnl_rate, stop_pct),
+        "kospi_rate": kospi, "kosdaq_rate": kosdaq,
+    }
+    prompt = _xs.build_prompt({
+        "symbol": symbol, "name": name, "qty": qty, "avg_price": avg_price, "cur_price": cur_price,
+        "pnl_rate": pnl_rate, "holding_minutes": hold_min, "peak_price": peak_v,
+        "drawdown_pct": _xs.drawdown_from_peak_pct(peak_v, cur_price), "stop_loss_pct": stop_pct,
+        "stop_distance_pct": meta["stop_distance_pct"], "kospi_rate": kospi, "kosdaq_rate": kosdaq,
+        "chart": chart, "directives": directives, "knowledge": knowledge, "lessons": lessons,
+        "self_history": self_hist,
+    })
+    out = await _ask_openwebui(prompt, session_id=_xs.SESSION_ID)
+    opinion, conf, reason = _xs.parse_opinion(out)
+    return {"opinion": opinion, "confidence": conf, "reason": reason,
+            "status": "ok" if opinion else "parse_fail", "meta": meta}
+
+
+@app.post("/api/jarvis/exit_shadow")
+async def jarvis_exit_shadow(request: Request):
+    try:
+        return await _exit_shadow_raw(await request.json())
+    except Exception as e:
+        logger.error(f"exit_shadow 오류: {e}")
+        return {"opinion": None, "confidence": None, "reason": f"의견 오류: {e}"[:200], "status": "error"}
 
 
 # ── 리스크 기반 포지션 사이징 (PM 승인, 2026-09-30) ────────────────────

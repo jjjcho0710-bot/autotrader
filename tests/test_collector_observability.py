@@ -268,34 +268,50 @@ class TestTokenRefresh(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCollectCounting(unittest.IsolatedAsyncioTestCase):
-    async def test_collect_one_returns_bool(self):
+    """[fix/minute-candle-collector] _collect_one은 현재가→Redis 캐시만 담당하고 DB에는 쓰지 않는다.
+    collect_all의 반환값은 분봉이 실제로 DB에 저장된 종목 수다."""
+
+    async def test_collect_one_returns_bool_and_never_writes_db(self):
         c = _collector([])
         with patch.object(kc.asyncio, "sleep", AsyncMock()), \
-             patch.object(kc.cache, "set_price", AsyncMock(), create=True), \
-             patch.object(kc.db, "insert_stock_ohlcv", AsyncMock(), create=True) as ins:
+             patch.object(kc.cache, "set_price", AsyncMock(), create=True) as sp, \
+             patch.object(kc.db, "insert_stock_ohlcv", AsyncMock(), create=True) as ins, \
+             patch.object(kc.db, "insert_stock_ohlcv_batch", AsyncMock(), create=True) as insb:
             c.get_price = AsyncMock(return_value={"price": 100, "open": 1, "high": 2, "low": 1, "volume": 3})
             self.assertTrue(await c._collect_one("005930"))
-            ins.assert_awaited_once()
+            sp.assert_awaited_once()
             c.get_price = AsyncMock(return_value={})
             self.assertFalse(await c._collect_one("005930"))
             c.get_price = AsyncMock(return_value={"price": 0})
             with self.assertLogs(kc.logger, level="WARNING"):
                 self.assertFalse(await c._collect_one("005930"))
-            self.assertEqual(ins.await_count, 1)
+            self.assertEqual(sp.await_count, 1)
+            ins.assert_not_awaited()
+            insb.assert_not_awaited()
 
-    async def test_collect_all_counts_actual_inserts(self):
+    def _patch_minutes(self, c, result):
+        c._collect_minutes = AsyncMock(return_value=result)
+
+    async def test_collect_all_returns_minute_saved_symbols(self):
         c = _collector([])
         c._collect_one = AsyncMock(side_effect=[True, False, RuntimeError("x"), True])
+        self._patch_minutes(c, {"attempted": 3, "failed": 1, "empty": 0, "saved_rows": 60, "saved_symbols": 2,
+                                "gap": 0, "due": 3, "pages": 3, "invalid": 0, "unconfirmed": 0,
+                                "outside": 0, "parse_error": 0})
         with patch.object(kc.asyncio, "sleep", AsyncMock()), \
              patch.object(kc.db, "get_watchlist_symbols", AsyncMock(return_value=["a", "b", "c", "d"]), create=True), \
              self.assertLogs(kc.logger, level="INFO") as cm:
             n = await c.collect_all()
         self.assertEqual(n, 2)
-        self.assertIn("insert 2/4", "\n".join(cm.output))
+        self.assertIn("insert 2종목", "\n".join(cm.output))
+        self.assertIn("현재가 2/4", "\n".join(cm.output))
 
-    async def test_collect_all_zero_inserts_logs_error_not_success(self):
+    async def test_collect_all_zero_minute_inserts_logs_error_not_success(self):
         c = _collector([])
-        c._collect_one = AsyncMock(return_value=False)
+        c._collect_one = AsyncMock(return_value=True)
+        self._patch_minutes(c, {"attempted": 2, "failed": 2, "empty": 0, "saved_rows": 0, "saved_symbols": 0,
+                                "gap": 0, "due": 2, "pages": 2, "invalid": 0, "unconfirmed": 0,
+                                "outside": 0, "parse_error": 0})
         with patch.object(kc.asyncio, "sleep", AsyncMock()), \
              patch.object(kc.db, "get_watchlist_symbols", AsyncMock(return_value=["a", "b"]), create=True), \
              self.assertLogs(kc.logger, level="INFO") as cm:
@@ -305,15 +321,13 @@ class TestCollectCounting(unittest.IsolatedAsyncioTestCase):
                             for r in cm.records))
         self.assertNotIn("수집 완료", "\n".join(cm.output))
 
-    async def test_redis_cache_failure_does_not_block_db_insert(self):
+    async def test_redis_cache_failure_does_not_fail_price_pass(self):
         c = _collector([])
         c.get_price = AsyncMock(return_value={"price": 100, "open": 1, "high": 2, "low": 1, "volume": 3})
         with patch.object(kc.asyncio, "sleep", AsyncMock()), \
              patch.object(kc.cache, "set_price", AsyncMock(side_effect=RuntimeError("redis down")), create=True), \
-             patch.object(kc.db, "insert_stock_ohlcv", AsyncMock(), create=True) as ins, \
              self.assertLogs(kc.logger, level="WARNING"):
             self.assertTrue(await c._collect_one("005930"))
-        ins.assert_awaited_once()
 
 
 # ── data_collector/main.py ───────────────────────────────

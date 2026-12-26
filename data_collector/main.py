@@ -111,7 +111,7 @@ class DataCollector:
         self._stall_alerted_date = today
         msg = (
             f"🚨 data-collector 분봉 수집 중단 의심 — 장중 {int(idle // 60)}분 동안 stock_ohlcv insert 0건 "
-            f"({now_kst.strftime('%Y-%m-%d %H:%M')} KST). 로그의 'KIS 현재가 오류' 줄(rt_cd/msg_cd)을 확인하세요."
+            f"({now_kst.strftime('%Y-%m-%d %H:%M')} KST). 로그의 'KIS 1분봉 오류'·'KIS 현재가 오류' 줄(rt_cd/msg_cd)을 확인하세요."
         )
         logger.error(msg)
         try:

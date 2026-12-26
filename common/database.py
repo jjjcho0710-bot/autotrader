@@ -49,6 +49,19 @@ class Database:
                 ON CONFLICT (symbol, ts) DO UPDATE
                 SET open=$3, high=$4, low=$5, close=$6, volume=$7
             """, symbol, ts, o, h, l, c, v)
+    async def insert_stock_ohlcv_batch(self, rows):
+        """분봉 여러 건을 한 번에 upsert한다. rows: [(symbol, ts, o, h, l, c, v), ...]. 같은 (symbol, ts)는 덮어쓴다(멱등)."""
+        if not rows:
+            return
+        async with self.pool.acquire() as conn:
+            await conn.executemany("""
+                INSERT INTO stock_ohlcv (symbol, ts, open, high, low, close, volume)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)
+                ON CONFLICT (symbol, ts) DO UPDATE
+                SET open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,
+                    close=EXCLUDED.close, volume=EXCLUDED.volume
+            """, rows)
+
     async def insert_trade(self, bot, asset_type, symbol, side, price, quantity, amount, strategy, pnl=None):
         async with self.pool.acquire() as conn:
             await conn.execute("""

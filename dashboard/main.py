@@ -3698,6 +3698,14 @@ async def stark_html():
     with open("static/stark.html", encoding="utf-8") as f:
         return f.read()
 
+# [AT] fix/minute-candle-collector — stock_ohlcv 신형/구형 행 구분.
+# 구형(~2026-12-24): ts = KST 벽시계 숫자가 UTC 라벨로 저장돼 항상 created_at 보다 약 9시간 뒤(실측 8:58~9:00)이고,
+#   open/high/low 는 현재가 조회의 당일 누적값(또는 0)이라 분봉이 아니다.
+# 신형: ts = KIS 분봉의 KST 시각을 tz-aware 로 저장한 진짜 시각이라 확정 후 insert 되므로 항상 ts <= created_at.
+# 기준선 테이블·컬럼을 새로 만들지 않고 행 자체의 성질로 구분한다. 시·고·저·종가 0 이하 행도 같이 제외한다.
+OHLCV_TRUE_MINUTE_SQL = "ts <= created_at AND open > 0 AND high > 0 AND low > 0 AND close > 0"
+
+
 # ── API 엔드포인트 ──────────────────────────────────────
 
 # ── ML / 백테스트 API ──────────────────────────────────
@@ -3710,7 +3718,7 @@ async def get_indicators(symbol: str, limit: int = 100):
             return {"success": False, "error": "DB 연결 없음"}
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM stock_ohlcv WHERE symbol=$1 ORDER BY ts DESC LIMIT $2",
+                f"SELECT * FROM stock_ohlcv WHERE symbol=$1 AND {OHLCV_TRUE_MINUTE_SQL} ORDER BY ts DESC LIMIT $2",
                 symbol, limit
             )
         if not rows:
@@ -3793,7 +3801,7 @@ async def get_features(symbol: str, limit: int = 200):
             return {"success": False, "error": "DB 연결 없음"}
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM stock_ohlcv WHERE symbol=$1 ORDER BY ts DESC LIMIT $2",
+                f"SELECT * FROM stock_ohlcv WHERE symbol=$1 AND {OHLCV_TRUE_MINUTE_SQL} ORDER BY ts DESC LIMIT $2",
                 symbol, limit
             )
         if len(rows) < 70:
@@ -4261,10 +4269,23 @@ async def _get_stock_prices_raw():
                 # Redis에 없으면 DB에서 최신 시세 조회
                 try:
                     async with db_pool.acquire() as conn:
-                        row = await conn.fetchrow(
-                            "SELECT close, open, high, low, volume FROM stock_ohlcv WHERE symbol=$1 AND close>0 ORDER BY ts DESC LIMIT 1",
-                            symbol
-                        )
+                        # 신형 분봉이 있으면 최신 거래일의 분봉을 일 단위로 집계해 시/고/저/누적거래량을 만든다
+                        # (분봉 한 개의 OHLC 를 당일 시·고·저가로 내보내지 않기 위함). 없으면 종전 쿼리(구형 행)로 폴백한다.
+                        row = await conn.fetchrow(f"""
+                            SELECT (array_agg(close ORDER BY ts DESC))[1] AS close,
+                                   (array_agg(open ORDER BY ts ASC))[1] AS open,
+                                   MAX(high) AS high, MIN(low) AS low, SUM(volume) AS volume
+                            FROM stock_ohlcv
+                            WHERE symbol=$1 AND {OHLCV_TRUE_MINUTE_SQL}
+                              AND (ts AT TIME ZONE 'Asia/Seoul')::date = (
+                                  SELECT (MAX(ts) AT TIME ZONE 'Asia/Seoul')::date FROM stock_ohlcv
+                                  WHERE symbol=$1 AND {OHLCV_TRUE_MINUTE_SQL})
+                        """, symbol)
+                        if not row or not row["close"]:
+                            row = await conn.fetchrow(
+                                "SELECT close, open, high, low, volume FROM stock_ohlcv WHERE symbol=$1 AND close>0 ORDER BY ts DESC LIMIT 1",
+                                symbol
+                            )
                     if row:
                         prices[symbol] = {
                             "symbol": symbol,
@@ -4336,12 +4357,13 @@ async def get_stock_ohlcv(symbol: str, limit: int = 60):
     """주식 OHLCV 조회"""
     try:
         async with db_pool.acquire() as conn:
-            rows = await conn.fetch("""
+            rows = await conn.fetch(f"""
                 SELECT * FROM stock_ohlcv
-                WHERE symbol = $1
+                WHERE symbol = $1 AND {OHLCV_TRUE_MINUTE_SQL}
                 ORDER BY ts DESC LIMIT $2
             """, symbol, limit)
-            data = [{"ts": r["ts"].isoformat(), "o": r["open"], "h": r["high"],
+            # 신형 행의 ts 는 진짜 시각이므로 KST(+09:00)로 내려 클라이언트가 그대로 KST 로 읽게 한다.
+            data = [{"ts": r["ts"].astimezone(KST).isoformat(), "o": r["open"], "h": r["high"],
                      "l": r["low"], "c": r["close"], "v": r["volume"]} for r in rows]
             return {"success": True, "data": list(reversed(data))}
     except Exception as e:
@@ -4894,7 +4916,7 @@ async def _market_checklist_raw():
     try:
         async with db_pool.acquire() as conn:
             latest = await conn.fetchrow(
-                "SELECT ts, created_at, close FROM stock_ohlcv ORDER BY ts DESC LIMIT 1"
+                "SELECT ts, created_at, close FROM stock_ohlcv ORDER BY created_at DESC LIMIT 1"
             )
         if latest:
             # [AT] fix/collector-observability: now는 aware(KST)인데 ts.replace(tzinfo=None)은 naive라
@@ -4902,9 +4924,13 @@ async def _market_checklist_raw():
             # 지연은 실제 insert 시각(created_at, 정상 timestamptz)으로 계산하고, ts는 표시에만 쓴다
             # (ts는 KST 벽시계가 UTC 라벨로 저장돼 있어 strftime이 그대로 KST 시각).
             ts_diff = _age_seconds(now, latest["created_at"] or latest["ts"].replace(tzinfo=None))
+            # 표시 시각: 신형 행(ts<=created_at)은 진짜 시각이라 KST 로 바꿔 보여주고, 구형 행은 종전대로 벽시계 그대로.
+            _ts = latest["ts"]
+            if latest["created_at"] and _ts <= latest["created_at"]:
+                _ts = _ts.astimezone(KST)
             checks["kis_realtime"] = {
                 "ok": ts_diff < 300,
-                "msg": f"최근 시세: {latest['ts'].strftime('%H:%M:%S')} ({int(ts_diff)}초 전)"
+                "msg": f"최근 시세: {_ts.strftime('%H:%M:%S')} ({int(ts_diff)}초 전)"
             }
         else:
             checks["kis_realtime"] = {"ok": False, "msg": "시세 데이터 없음"}

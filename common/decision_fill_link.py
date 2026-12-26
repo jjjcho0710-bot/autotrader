@@ -66,7 +66,8 @@ def _as_aware(dt: Any) -> Optional[datetime]:
 
 
 def build_fill(*, late: bool, filled_qty: Any, avg_price: Any, source: str,
-               decided_at: Optional[datetime] = None, filled_at: Optional[datetime] = None) -> Dict[str, Any]:
+               decided_at: Optional[datetime] = None, filled_at: Optional[datetime] = None,
+               extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """features_json.fill 값을 만든다. delay_sec = 체결 확정 시각 - 결정 시각(결정 시각을 모르면 None)."""
     filled_at = (_as_aware(filled_at) or datetime.now(KST)).astimezone(KST)
     dec = _as_aware(decided_at)
@@ -74,7 +75,7 @@ def build_fill(*, late: bool, filled_qty: Any, avg_price: Any, source: str,
     if qty is not None and qty == int(qty):
         qty = int(qty)
     price = _num(avg_price)
-    return {
+    fill = {
         "executed": True,
         "late": bool(late),
         "filled_qty": qty,
@@ -83,6 +84,9 @@ def build_fill(*, late: bool, filled_qty: Any, avg_price: Any, source: str,
         "delay_sec": None if dec is None else max(0, int((filled_at - dec).total_seconds())),
         "source": source,
     }
+    if extra:   # [AT] fix/overfill-detection: 과다 체결 감지 시 overfill/requested_qty/overfill_qty (기본 호출은 불변)
+        fill.update(extra)
+    return fill
 
 
 def is_ai_strategy(strategy: Optional[str]) -> bool:
@@ -151,6 +155,7 @@ async def link_fill(
     pool: Any, *, symbol: str, side: str, strategy: Optional[str], decision_id: Optional[int],
     filled_qty: Any, avg_price: Any, late: bool, source: str,
     order_ts: Optional[float] = None, skip_if_filled: bool = False,
+    extra_fill: Optional[Dict[str, Any]] = None,
 ) -> Optional[int]:
     """체결 확정 결과를 결정 행에 병합한다. 병합한 결정 id 또는 None. 어떤 예외도 던지지 않는다.
     BUY만 대상(매도는 결정 행과 연결하지 않는다)."""
@@ -172,7 +177,7 @@ async def link_fill(
                 return None
             did, decided_at = match
         fill = build_fill(late=late, filled_qty=filled_qty, avg_price=avg_price, source=source,
-                          decided_at=decided_at)
+                          decided_at=decided_at, extra=extra_fill)
         ok = await merge_features(pool, did, {"fill": fill})
         if ok:
             logger.info(f"체결→결정 연결 [{symbol}] decision_id={did} source={source} "

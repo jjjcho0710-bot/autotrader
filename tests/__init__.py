@@ -4,3 +4,7 @@
 import os
 
 os.environ.setdefault("SURGE_FAIL_CLOSED", "false")
+
+# [AT] feat/exit-shadow-judgment: 보유 의견 shadow는 운영 기본값 true지만, _run_cycle을 도는 기존 테스트가 장중 시각에
+# 실제 HTTP 호출 태스크를 띄우지 않도록 테스트 프로세스 기본값만 끈다. 전용 테스트는 patch.dict(os.environ)로 켠다.
+os.environ.setdefault("EXIT_SHADOW_ENABLED", "false")

@@ -17,6 +17,7 @@ from common import protective_rules
 from common.fill_recording import resolve_fill_price
 from common.late_fill_tracker import register_partial_fill
 from common.exit_decision_log import log_exit_judgment
+from common import exit_shadow_log
 from common.market_calendar import is_trading_day, is_calendar_stale, CALENDAR_COVERS_THROUGH
 from kis_trader import KISTrader
 from ml_report import build_ml_report_text
@@ -136,6 +137,8 @@ class StockTrader:
         self.strategies = {}
         self.ml_trained_date = None
         self._selling   = set()  # 현재 매도 처리중인 심볼 (동시 매도 주문 충돌 방지)
+        self._shadow_tasks = set()   # [AT] feat/exit-shadow-judgment: 진행 중 shadow 태스크(GC 방지)
+        self._shadow_peak_known = set()  # shadow_peak 를 추적 중인 종목(청산 시 키 삭제용)
         self._safety_net_checked_date = None  # 달력 미반영 휴장일 안전망, 하루 1회만 확인
         self._safety_net_holiday_date = None  # 안전망이 휴장으로 판정한 날짜 — 그날은 사이클 전체 스킵
         self._calendar_stale_warned_date = None  # 달력 커버 범위 초과 경고, 하루 1회만 로그
@@ -249,6 +252,88 @@ class StockTrader:
         if pnl_rate < 10.0:
             return StockTrader.EXIT_BAND_AI_JUDGE
         return StockTrader.EXIT_BAND_HALF_LOCK_TRAIL
+
+    # ── 보유/매도 의견 shadow (관찰 전용, [AT] feat/exit-shadow-judgment) ──────────
+    async def _exit_shadow_tick(self, positions_ok: bool):
+        """사이클 앞머리에서 호출. 고점 갱신(Redis 몇 번)과 호출 대상 선정만 하고, 실제 호출은 별도 태스크로 던진다.
+        어떤 예외도 밖으로 내지 않는다 — 매매 흐름(손절·익절·주문)과 완전히 분리된다."""
+        try:
+            if not exit_shadow_log.shadow_enabled() or not positions_ok:
+                return
+            redis = cache.client
+            held = set()
+            for symbol, pos in list(self.positions.items()):
+                try:
+                    qty = float(pos.get("qty", 0) or 0)
+                    cur, avg = float(pos.get("cur_price", 0) or 0), float(pos.get("avg_price", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if qty <= 0:
+                    continue
+                held.add(symbol)
+                peak = await exit_shadow_log.update_peak(redis, symbol, cur)
+                self._shadow_peak_known.add(symbol)
+                if cur <= 0 or avg <= 0:
+                    continue
+                now_kst = datetime.now(timezone(timedelta(hours=9)))
+                if not exit_shadow_log.in_shadow_window(now_kst):
+                    continue
+                cool_key = exit_shadow_log.COOL_KEY.format(symbol=symbol)
+                if await redis.get(cool_key):
+                    continue
+                # 호출 성공·실패와 무관하게 간격을 지킨다(실패 폭주 방지)
+                await redis.setex(cool_key, exit_shadow_log.shadow_interval_sec(), "1")
+                snap = dict(pos)
+                snap["peak_price"] = peak
+                task = asyncio.create_task(self._exit_shadow_one(symbol, snap))
+                self._shadow_tasks.add(task)
+                task.add_done_callback(self._shadow_task_done)
+            await exit_shadow_log.clear_peaks(redis, held, self._shadow_peak_known)
+            self._shadow_peak_known &= held
+        except Exception as e:
+            logger.warning(f"shadow 틱 오류(무시): {type(e).__name__}: {str(e)[:120]}")
+
+    def _shadow_task_done(self, task):
+        self._shadow_tasks.discard(task)
+        try:
+            if not task.cancelled() and task.exception() is not None:   # 예외를 회수해 'never retrieved' 경고 방지
+                logger.warning(f"shadow 태스크 예외(무시): {type(task.exception()).__name__}")
+        except Exception:
+            pass
+
+    async def _exit_shadow_one(self, symbol: str, pos: dict):
+        """한 종목 의견 요청 + stark_decisions 기록. 호출 타임아웃 20초 이하, 모든 예외 격리."""
+        t0 = _time.monotonic()
+        opinion = confidence = None
+        reason, status, call_error, meta = "", None, None, {}
+        qty = pos.get("qty")
+        avg, cur = pos.get("avg_price"), pos.get("cur_price")
+        pnl_rate = (cur - avg) / avg * 100 if avg and avg > 0 and cur else None
+        try:
+            import aiohttp as http
+            to = exit_shadow_log.CALL_TIMEOUT_SEC
+            async with http.ClientSession() as session:
+                resp = await asyncio.wait_for(session.post(
+                    f"{DASHBOARD_URL}/api/jarvis/exit_shadow",
+                    json={"symbol": symbol, "name": pos.get("name", symbol), "qty": qty,
+                          "avg_price": avg, "cur_price": cur, "pnl_rate": pnl_rate,
+                          "peak_price": pos.get("peak_price")},
+                    timeout=http.ClientTimeout(total=to)), timeout=to)
+                dj = await asyncio.wait_for(resp.json(), timeout=to)
+            opinion, confidence = dj.get("opinion"), dj.get("confidence")
+            reason, status, meta = dj.get("reason", ""), dj.get("status"), dj.get("meta") or {}
+        except Exception as de:
+            call_error = "timeout" if isinstance(de, (asyncio.TimeoutError, TimeoutError)) else "request_error"
+            reason = f"요청 실패: {type(de).__name__}"
+            logger.warning(f"shadow 의견 요청 실패(무시) [{symbol}]: {type(de).__name__}")
+        try:
+            await exit_shadow_log.log_exit_shadow(
+                db.pool, symbol=symbol, name=pos.get("name", symbol), strategy=None,
+                opinion=opinion, confidence=confidence, reason=reason, status=status, call_error=call_error,
+                qty=qty, avg_price=avg, cur_price=cur, pnl_rate=pnl_rate, peak_price=pos.get("peak_price"),
+                meta=meta, elapsed_ms=int((_time.monotonic() - t0) * 1000))
+        except Exception as le:
+            logger.warning(f"shadow 의견 기록 실패(무시) [{symbol}]: {le}")
 
     # ── Redis 전략 변경 구독 ─────────────────────────────
     async def subscribe_strategy_updates(self):
@@ -1228,6 +1313,9 @@ class StockTrader:
 
         # ① 보유 포지션 조회 & 손절/익절 체크
         positions_ok = await self._load_positions()
+
+        # [AT] feat/exit-shadow-judgment: 관찰 전용. 격리된 try-except + 별도 태스크라 아래 매매 흐름에 영향 없음.
+        await self._exit_shadow_tick(positions_ok)
 
         default_strategy = self.build_strategy(strat_name, params)
 

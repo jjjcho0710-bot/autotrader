@@ -25,6 +25,7 @@ from typing import Any, Dict, Optional
 
 from common.config import config
 from common.fill_recording import partial_fill_note, resolve_fill_price, resolve_filled_quantity
+from common.overfill_alert import overfill_fill_extra, report_overfill
 from common.decision_fill_link import link_fill
 from common.late_fill_tracker import register_partial_fill
 from common.market_calendar import is_trading_day
@@ -1157,6 +1158,7 @@ async def _finalize_filled_order(
     send_channel_fn: Optional[Any] = None, requested_qty: Optional[float] = None,
     order_no: Optional[str] = None, avg_fill_price: Optional[float] = None,
     low_price: bool = False, surge_5d: bool = False, decision_id: Optional[int] = None,
+    fill_extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """체결이 확인된 주문(정상 성공 또는 응답불명→보유수량 재확인으로 체결 확정)의 공통
     후처리: in-flight 기록, pnl 계산, trade_history/매매일지 기록, 텔레그램 보고, 캐시 무효화.
@@ -1217,7 +1219,8 @@ async def _finalize_filled_order(
             await link_fill(
                 pool, symbol=symbol, side="buy", strategy=strategy, decision_id=decision_id,
                 filled_qty=qty, avg_price=price, late=False,
-                source="immediate" if label == "완료" else "recon")
+                source="immediate" if label == "완료" else "recon",
+                extra_fill=fill_extra)
         except Exception as e:
             logger.warning(f"체결→결정 연결 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
     label_text = "일부 체결" if fill_note else label
@@ -1665,6 +1668,16 @@ async def execute(
 
         if order.get("success") and not order.get("fill_unconfirmed"):
             filled_qty = resolve_filled_quantity(order, qty)
+            # [AT] fix/overfill-detection: 체결 수량이 주문 수량보다 크면 감지·경고만 한다(기록값은 그대로).
+            # 로그·알림 실패는 report_overfill 안에서 격리되고, 결정 행 표시는 fill_extra로 link_fill에 전달한다.
+            _fill_extra = None
+            try:
+                await report_overfill(symbol=symbol, name=name, side=action, requested_qty=qty,
+                                      filled_qty=filled_qty, order_no=order.get("order_no"),
+                                      redis=redis, send_telegram_fn=send_telegram_fn, source="자동매매")
+                _fill_extra = overfill_fill_extra(filled_qty, qty)
+            except Exception as e:
+                logger.warning(f"과다 체결 감지 실패(무시) [{symbol}]: {_safe_exc_text(e)}")
             return await _finalize_filled_order(
                 symbol=symbol, name=name, bot=bot, action=action, action_kr=action_kr,
                 price=price, qty=filled_qty, requested_qty=qty, strategy=strategy, reason=reason,
@@ -1674,7 +1687,7 @@ async def execute(
                 invalidate_cache_fn=invalidate_cache_fn, send_channel_fn=send_channel_fn,
                 order_no=order.get("order_no"), avg_fill_price=order.get("avg_fill_price"),
                 low_price=entry_risk["low_price"], surge_5d=entry_risk["surge_5d"],
-                decision_id=(decision or {}).get("decision_id"),
+                decision_id=(decision or {}).get("decision_id"), fill_extra=_fill_extra,
             )
 
         if order.get("uncertain") or order.get("fill_unconfirmed"):

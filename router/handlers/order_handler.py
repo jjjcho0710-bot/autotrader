@@ -20,6 +20,7 @@ from typing import Any, Optional
 from common.config import config as _default_config
 from common.fill_recording import partial_fill_note, resolve_fill_price, resolve_filled_quantity
 from common.late_fill_tracker import register_partial_fill
+from common.overfill_alert import report_overfill
 from common.position_sizing import (
     DEFAULT_STOP_LOSS_PCT,
     compute_atr_pct,
@@ -287,6 +288,10 @@ async def handle_proposal_response(
             requested_qty = buy_qty
             if order.get("success") and not order.get("fill_unconfirmed"):
                 filled_qty = resolve_filled_quantity(order, requested_qty)
+                # [AT] fix/overfill-detection: 감지·경고만(기록값 불변, 실패 격리)
+                await report_overfill(symbol=symbol, name=target["name"], side="buy", requested_qty=requested_qty,
+                                      filled_qty=filled_qty, order_no=order.get("order_no"), redis=redis,
+                                      send_telegram_fn=send_telegram_fn, source="제안승인")
                 fill_note = partial_fill_note(filled_qty, requested_qty)
                 # trade_history.price는 체결평균가 기준으로 기록한다(주문가는 체결평균가를
                 # 못 구했을 때만 대체값으로 쓴다, [AT] record-fill-price).
@@ -612,6 +617,10 @@ async def handle_trade_command(
 
         if result.get("success") and not result.get("fill_unconfirmed"):
             filled_qty = resolve_filled_quantity(result, qty)
+            # [AT] fix/overfill-detection: 감지·경고만(기록값 불변, 실패 격리). 매도 경로도 같은 함수를 쓰므로 동일 적용.
+            await report_overfill(symbol=symbol, name=name, side=action, requested_qty=qty,
+                                  filled_qty=filled_qty, order_no=result.get("order_no"), redis=redis,
+                                  send_telegram_fn=send_telegram_fn, source="채팅 직접매매")
             fill_note = partial_fill_note(filled_qty, qty)
             # trade_history.price는 체결평균가 기준으로 기록한다(주문가는 체결평균가를
             # 못 구했을 때만 대체값으로 쓴다, [AT] record-fill-price).

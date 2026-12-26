@@ -29,6 +29,20 @@ def resolve_filled_quantity(order: Dict[str, Any], requested_qty: float) -> Opti
     return requested_qty
 
 
+def detect_overfill(filled_qty: Any, requested_qty: Any) -> float:
+    """체결 수량이 요청 수량보다 크면 그 초과분(양수), 아니면 0.0을 돌려준다(순수 함수, 감지 전용).
+
+    기록값은 바꾸지 않는다: resolve_filled_quantity()는 KIS가 보고한 값을 그대로 돌려주고, 이 함수는 그 값을
+    깎지 않는다(진짜 초과 체결이면 실제 보유와 장부가 어긋나므로). 값이 없거나 숫자가 아니면 0.0(미감지)."""
+    try:
+        if filled_qty is None or requested_qty is None:
+            return 0.0
+        excess = float(filled_qty) - float(requested_qty)
+    except (TypeError, ValueError):
+        return 0.0
+    return excess if excess > 0 else 0.0
+
+
 def partial_fill_note(filled_qty: Optional[float], requested_qty: Optional[float]) -> str:
     """부분체결이면 "일부 체결 N/M주 (미체결 K주)", 전량체결이거나 판정 불가면 빈 문자열."""
     if filled_qty is None or requested_qty is None or filled_qty >= requested_qty:

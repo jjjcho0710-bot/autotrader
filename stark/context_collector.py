@@ -83,6 +83,7 @@ async def collect(
                 FROM trade_journal
                 WHERE symbol=$1 AND bot=$2
                   AND jarvis_decision IS DISTINCT FROM 'EXECUTE_LATE_FILL_INCREMENT'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                   AND DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
                 ORDER BY ts
             """, symbol, bot)

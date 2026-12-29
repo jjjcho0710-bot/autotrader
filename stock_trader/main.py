@@ -16,6 +16,8 @@ from common import position_sizing
 from common import protective_rules
 from common.fill_recording import resolve_fill_price
 from common.late_fill_tracker import register_partial_fill
+from common.rule_exit_journal import (
+    log_rule_exit_journal, RULE_EXIT_KIND_STOP_LOSS, RULE_EXIT_KIND_EOD_CUT)
 from common.exit_decision_log import log_exit_judgment
 from common import exit_shadow_log
 from common.market_calendar import is_trading_day, is_calendar_stale, CALENDAR_COVERS_THROUGH
@@ -1252,6 +1254,10 @@ class StockTrader:
                             cache.client, order_no=result["order_no"], symbol=symbol,
                             side="SELL", bot="stock_trader", requested_qty=qty, recorded_qty=_fq,
                             strategy=label, price=_fill_price, cost_basis_avg_price=avg_price)
+                    # [AT] fix/rule-exit-journal: 매매일지 1행(격리·타임아웃, 실패해도 흐름 불변)
+                    await log_rule_exit_journal(
+                        db.pool, kind=RULE_EXIT_KIND_EOD_CUT, symbol=symbol, name=nm, strategy=label,
+                        price=_fill_price, qty=_fq, pnl=_fpnl, pnl_rate=pnl_rate)
                     await self._invalidate_position_cache()
                     if remain > 0:
                         pos["qty"] = remain
@@ -1381,6 +1387,11 @@ class StockTrader:
                                 strategy=f"{sell_strat}_손절", price=_fill_price,
                                 cost_basis_avg_price=avg_price,
                             )
+                        # [AT] fix/rule-exit-journal: 매매일지 1행(격리·타임아웃, 실패해도 흐름 불변)
+                        await log_rule_exit_journal(
+                            db.pool, kind=RULE_EXIT_KIND_STOP_LOSS, symbol=symbol, name=nm,
+                            strategy=f"{sell_strat}_손절", price=_fill_price, qty=_fq, pnl=_fpnl,
+                            pnl_rate=pnl_rate)
                         await self._invalidate_position_cache()
                         try:
                             await cache.client.delete(f"sell_fail_streak:{symbol}")

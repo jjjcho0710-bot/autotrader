@@ -1862,6 +1862,7 @@ async def _score_journal() -> str:
                 FROM trade_journal
                 WHERE DATE(ts AT TIME ZONE 'Asia/Seoul') >= (NOW() AT TIME ZONE 'Asia/Seoul')::date - INTERVAL '3 day'
                   AND bot='stock_trader' AND eval_at IS NULL AND price > 0
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                 ORDER BY ts ASC
             """)
         if not rows:
@@ -1870,7 +1871,8 @@ async def _score_journal() -> str:
                 total_today = await conn.fetchval("""
                     SELECT COUNT(*) FROM trade_journal
                     WHERE DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
-                      AND bot='stock_trader'""")
+                      AND bot='stock_trader'
+                      AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'""")
             if not total_today:
                 await _send_telegram("📝 오늘 판단 채점: 기록 0건\n(전략 신호 미발생 — 매수 시도 자체가 없었음)",
                                       dest="personal" if CHANNEL_SLIM else "channel")
@@ -2056,6 +2058,7 @@ async def _jarvis_evening_review(target_date=None):
                 SELECT symbol, name, jarvis_decision, eval_pnl_rate
                 FROM trade_journal
                 WHERE bot='stock_trader'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                   AND DATE(ts AT TIME ZONE 'Asia/Seoul') = $1
                 ORDER BY ts""", today)
         if not trades and not jdg:
@@ -2135,7 +2138,8 @@ async def _jarvis_weekend_study_report():
                        COUNT(*) FILTER (WHERE jarvis_decision='SKIP' AND eval_pnl_rate >= $1) AS missed,
                        COUNT(*) FILTER (WHERE jarvis_decision='SKIP' AND eval_pnl_rate IS NOT NULL AND eval_pnl_rate < $1) AS good_skip
                 FROM trade_journal
-                WHERE bot='stock_trader' AND ts > NOW() - INTERVAL '7 days'""", SCORE_HIT_THRESHOLD_PCT)
+                WHERE bot='stock_trader' AND ts > NOW() - INTERVAL '7 days'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'""", SCORE_HIT_THRESHOLD_PCT)
             # 반복 SKIP-상승 종목 상위 (1회성 SKIP은 "반복"이 아니므로 제외)
             miss_rows = await conn.fetch("""
                 SELECT COALESCE(name, symbol) AS nm, COUNT(*) AS n, AVG(eval_pnl_rate) AS avg_r
@@ -2249,7 +2253,8 @@ async def _jarvis_unified_daily_report():
                        COUNT(*) FILTER (WHERE jarvis_decision IN ('EXECUTE','EXECUTE_SMALL')) AS ex,
                        COUNT(*) FILTER (WHERE jarvis_decision='SKIP') AS sk
                 FROM trade_journal
-                WHERE DATE(ts AT TIME ZONE 'Asia/Seoul')=$1""", today)
+                WHERE DATE(ts AT TIME ZONE 'Asia/Seoul')=$1
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'""", today)
 
         async def _fmt(trades, is_stock=False):
             if not trades:
@@ -2459,6 +2464,7 @@ async def _jarvis_weekly_review():
                        DATE(ts AT TIME ZONE 'Asia/Seoul') AS d
                 FROM trade_journal
                 WHERE bot='stock_trader' AND ts > NOW() - INTERVAL '7 days'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                 ORDER BY ts""")
             trades = await conn.fetch("""
                 SELECT symbol, side, pnl, strategy FROM trade_history
@@ -7209,6 +7215,7 @@ async def _training_summary_raw(days: int = 14):
                        COUNT(*) AS total
                 FROM trade_journal
                 WHERE ts >= NOW() - ($1 || ' days')::interval AND eval_at IS NOT NULL
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                 GROUP BY 1 ORDER BY 1 DESC""", str(days), SCORE_HIT_THRESHOLD_PCT)
         return {"success": True,
                 "lessons": [{"content": r["content"], "ts": r["created_at"].isoformat()} for r in lessons],
@@ -7264,6 +7271,7 @@ async def run_review_now():
             latest = await conn.fetchval("""
                 SELECT DATE(ts AT TIME ZONE 'Asia/Seoul') FROM trade_journal
                 WHERE bot='stock_trader'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                 ORDER BY ts DESC LIMIT 1""")
         await _jarvis_evening_review(latest)
         return {"success": True, "reviewed_date": str(latest),
@@ -7654,6 +7662,7 @@ async def _get_journal_raw(days: int = 7):
                        price, qty, source
                 FROM trade_journal
                 WHERE ts >= NOW() - ($1 || ' days')::interval
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                 ORDER BY ts DESC LIMIT 200
             """, str(days))
         total = len(rows)
@@ -7731,6 +7740,7 @@ async def _exit_shadow_self_history(symbol: str) -> str:
                 FROM trade_journal
                 WHERE symbol=$1 AND bot='stock_trader'
                   AND jarvis_decision IS DISTINCT FROM 'EXECUTE_LATE_FILL_INCREMENT'
+                  AND jarvis_decision IS DISTINCT FROM 'RULE_EXIT_SELL'
                   AND DATE(ts AT TIME ZONE 'Asia/Seoul') = (NOW() AT TIME ZONE 'Asia/Seoul')::date
                 ORDER BY ts
             """, symbol)

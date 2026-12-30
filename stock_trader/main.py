@@ -2022,14 +2022,14 @@ class StockTrader:
             try:
                 async with db.pool.acquire() as conn:
                     sup = await conn.fetchrow("""
-                        SELECT foreign_net, institute_net
+                        SELECT foreign_net, institution_net
                         FROM stock_supply
                         WHERE symbol=$1
                         ORDER BY date DESC LIMIT 1
                     """, symbol)
                 if sup:
                     fn = int(sup["foreign_net"] or 0)
-                    inst = int(sup["institute_net"] or 0)
+                    inst = int(sup["institution_net"] or 0)
                     supply_reason = f"외국인{fn:+,} 기관{inst:+,}"
                     supply_score = (1 if fn > 0 else -1 if fn < 0 else 0) + \
                                    (1 if inst > 0 else -1 if inst < 0 else 0)
